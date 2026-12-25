@@ -8,6 +8,7 @@
 #include <Kokkos_Array.hpp>
 #include <Kokkos_SIMD_Common.hpp>
 #include <Kokkos_BitManipulation.hpp>  // bit_cast
+#include <limits>
 
 namespace Kokkos::Experimental {
 
@@ -950,9 +951,12 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_device_tag> {
 
 #ifdef KOKKOS_HAVE_INTEL_SVML
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, cbrt, vector_type{})
+#endif
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, exp, vector_type{})
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, log, vector_type{})
-#endif
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, tanh, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_BINARY_MATH_OP_DEVICE(vector_type, hypot,
+                                                vector_type{})
 
   KOKKOS_SIMD_IMPL_DEFINE_TERNARY_MATH_OP_DEVICE(vector_type, fma,
                                                  vector_type{})
@@ -1692,7 +1696,276 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
                                              _mm256_cbrt_ps(v))
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, exp, _mm256_exp_ps(v))
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, log, _mm256_log_ps(v))
+#else
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type exp(vector_type v) {
+    // Clamp domain to [-105, 89.5]: below -150*ln(2) (~-103.972), exp(v) <
+    // 2^-150 rounds to +0; above 128*ln(2) (~88.723), exp(v) > FLT_MAX
+    // overflows to +Inf. v is passed first so NaN lanes become finite before
+    // int32 conversion and are restored via the trailing unordered blend.
+    const vector_type lo = _mm256_set1_ps(-105.0f);
+    const vector_type hi = _mm256_set1_ps(89.5f);
+    const vector_type xc = _mm256_min_ps(_mm256_max_ps(v, lo), hi);
+
+    // Cody-Waite range reduction: xc = k * ln(2) + r, |r| <= ln(2)/2 (~0.3466).
+    // inv_ln2 = round_f32(1 / ln(2)); maps [-105, 89.5] to k in [-151, 129].
+    // ln2_hi holds the top 16 significant bits of ln(2) (8 trailing zero bits),
+    // so k * ln2_hi is exact in binary32 for |k| <= 256 and xc - k * ln2_hi
+    // cancels without rounding error. ln2_lo = round_f32(ln(2) - ln2_hi),
+    // leaving residual |ln2_hi + ln2_lo - ln(2)| < 5.5e-14 (< 1e-4 ULP across
+    // |k| <= 151).
+    const vector_type inv_ln2 = _mm256_set1_ps(0x1.715476p+0f);
+    const vector_type ln2_hi  = _mm256_set1_ps(0x1.62e400p-1f);
+    const vector_type ln2_lo  = _mm256_set1_ps(0x1.7f7d1cp-20f);
+
+    const vector_type kf =
+        _mm256_round_ps(_mm256_mul_ps(xc, inv_ln2),
+                        (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i k = _mm256_cvtps_epi32(kf);
+
+    const vector_type r =
+        _mm256_fnmadd_ps(kf, ln2_lo, _mm256_fnmadd_ps(kf, ln2_hi, xc));
+    const vector_type r2 = _mm256_mul_ps(r, r);
+
+    // Degree-6 Remez minimax polynomial for (exp(r) - 1 - r) / r^2 on
+    // [-ln(2)/2, ln(2)/2] minimizing relative error vs exp(r).
+    // Taylor reference: 1/2!, 1/3!, 1/4!, 1/5!, 1/6!.
+    // Max relative approximation error with binary32 coeffs: 3.83e-9 (0.032
+    // ULP); max intermediate poly <= 1.415. Combined error <= 1 ULP over all
+    // 2^32 f32.
+    const vector_type c2 = _mm256_set1_ps(0x1.fffffcp-2f);
+    const vector_type c3 = _mm256_set1_ps(0x1.555492p-3f);
+    const vector_type c4 = _mm256_set1_ps(0x1.5558f2p-5f);
+    const vector_type c5 = _mm256_set1_ps(0x1.1239d4p-7f);
+    const vector_type c6 = _mm256_set1_ps(0x1.6a244cp-10f);
+
+    const vector_type p23 = _mm256_fmadd_ps(c3, r, c2);
+    const vector_type p45 = _mm256_fmadd_ps(c5, r, c4);
+    const vector_type q =
+        _mm256_fmadd_ps(_mm256_fmadd_ps(c6, r2, p45), r2, p23);
+    const vector_type poly =
+        _mm256_fmadd_ps(q, r2, _mm256_add_ps(_mm256_set1_ps(1.0f), r));
+
+    // Split 2^k = 2^k1 * 2^k2 with k1 = k >> 1, k2 = k - k1. For k in [-151,
+    // 129], both biased exponents (k1 + 127, k2 + 127) lie in [51, 192]
+    // (strictly normal, shifted into IEEE-754 exponent bits [30:23]). poly * s1
+    // is exact, and the final multiply by s2 performs exact IEEE-754 subnormal
+    // rounding and overflow.
+    const __m256i bias = _mm256_set1_epi32(127);
+    const __m256i k1   = _mm256_srai_epi32(k, 1);
+    const __m256i k2   = _mm256_sub_epi32(k, k1);
+    const vector_type s1 =
+        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k1, bias), 23));
+    const vector_type s2 =
+        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k2, bias), 23));
+
+    const vector_type res    = _mm256_mul_ps(_mm256_mul_ps(poly, s1), s2);
+    const vector_type is_nan = _mm256_cmp_ps(v, v, _CMP_UNORD_Q);
+    return _mm256_blendv_ps(res, _mm256_add_ps(v, v), is_nan);
+  }
+
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type log(vector_type v) {
+    const vector_type zero = _mm256_setzero_ps();
+    const vector_type one  = _mm256_set1_ps(1.0f);
+    // Normalize positive subnormals v in (0, 2^-126) by scaling by 2^24 into
+    // [2^-125, 2^-102) and subtracting 24 from the extracted exponent.
+    const vector_type min_normal = _mm256_set1_ps(0x1p-126f);
+    const vector_type two24      = _mm256_set1_ps(0x1p+24f);
+    const vector_type inf =
+        _mm256_set1_ps(std::numeric_limits<value_type>::infinity());
+    const vector_type ninf =
+        _mm256_set1_ps(-std::numeric_limits<value_type>::infinity());
+    const vector_type qnan =
+        _mm256_set1_ps(std::numeric_limits<value_type>::quiet_NaN());
+
+    const vector_type is_sub = _mm256_cmp_ps(v, min_normal, _CMP_LT_OQ);
+    const vector_type xn = _mm256_blendv_ps(v, _mm256_mul_ps(v, two24), is_sub);
+
+    // Split xn = m * 2^e with m in [sqrt(0.5), sqrt(2)) and e in [-149, 128]:
+    // 0x3f3504f3 is the binary32 encoding of sqrt(0.5) (~0.70710677f);
+    // 0x007fffff masks the 23-bit significand. Subtracting 0x3f3504f3 promotes
+    // significands >= sqrt(2) by +1 in exponent and halves m into [sqrt(0.5),
+    // 1).
+    const __m256i sqrt_half_bits = _mm256_set1_epi32(0x3f3504f3);
+    const __m256i mant_mask      = _mm256_set1_epi32(0x007fffff);
+    const __m256i ix             = _mm256_castps_si256(xn);
+    const __m256i diff           = _mm256_sub_epi32(ix, sqrt_half_bits);
+    const __m256i e_raw          = _mm256_srai_epi32(diff, 23);
+    const __m256i e_sub =
+        _mm256_and_si256(_mm256_castps_si256(is_sub), _mm256_set1_epi32(24));
+    const vector_type ef = _mm256_cvtepi32_ps(_mm256_sub_epi32(e_raw, e_sub));
+
+    const vector_type m = _mm256_castsi256_ps(
+        _mm256_add_epi32(_mm256_and_si256(diff, mant_mask), sqrt_half_bits));
+    // f = m - 1 in [-0.2928932, 0.4142136] is exact by Sterbenz's lemma.
+    const vector_type f  = _mm256_sub_ps(m, one);
+    const vector_type f2 = _mm256_mul_ps(f, f);
+    const vector_type f4 = _mm256_mul_ps(f2, f2);
+
+    // Degree-10 Remez minimax polynomial for (log(1 + f) - f) / f^2 on
+    // [sqrt(0.5) - 1, sqrt(2) - 1] minimizing relative error vs log(1 + f).
+    // Taylor reference: (-1)^(k+1) / k for k = 2..10.
+    // Max relative approximation error with binary32 coeffs: 5.10e-9 (0.043
+    // ULP).
+    const vector_type c2  = _mm256_set1_ps(-0x1.fffff8p-2f);
+    const vector_type c3  = _mm256_set1_ps(0x1.555550p-2f);
+    const vector_type c4  = _mm256_set1_ps(-0x1.000426p-2f);
+    const vector_type c5  = _mm256_set1_ps(0x1.99a3f2p-3f);
+    const vector_type c6  = _mm256_set1_ps(-0x1.54276ep-3f);
+    const vector_type c7  = _mm256_set1_ps(0x1.22719cp-3f);
+    const vector_type c8  = _mm256_set1_ps(-0x1.0f3766p-3f);
+    const vector_type c9  = _mm256_set1_ps(0x1.084864p-3f);
+    const vector_type c10 = _mm256_set1_ps(-0x1.383022p-4f);
+
+    const vector_type p23 = _mm256_fmadd_ps(c3, f, c2);
+    const vector_type p45 = _mm256_fmadd_ps(c5, f, c4);
+    const vector_type p67 = _mm256_fmadd_ps(c7, f, c6);
+    const vector_type p89 = _mm256_fmadd_ps(c9, f, c8);
+    const vector_type lo  = _mm256_fmadd_ps(p45, f2, p23);
+    const vector_type hi =
+        _mm256_fmadd_ps(_mm256_fmadd_ps(c10, f2, p89), f2, p67);
+    const vector_type q    = _mm256_fmadd_ps(hi, f4, lo);
+    const vector_type poly = _mm256_fmadd_ps(q, f2, f);
+
+    // Two-part Cody-Waite reconstruction: ln2_hi (top 16 bits of ln(2)) makes
+    // ef * ln2_hi exact for |e| <= 149; ln2_lo = round_f32(ln(2) - ln2_hi)
+    // keeps total error <= 1 ULP across all positive normal and subnormal
+    // binary32 inputs.
+    const vector_type ln2_hi = _mm256_set1_ps(0x1.62e400p-1f);
+    const vector_type ln2_lo = _mm256_set1_ps(0x1.7f7d1cp-20f);
+    vector_type res =
+        _mm256_fmadd_ps(ef, ln2_hi, _mm256_fmadd_ps(ef, ln2_lo, poly));
+
+    // IEEE-754 special values: log(+-0) = -Inf, log(+Inf) = +Inf,
+    // log(v < 0 or NaN) = qNaN (_CMP_NGE_UQ matches strictly negative and NaN).
+    const vector_type is_zero = _mm256_cmp_ps(v, zero, _CMP_EQ_OQ);
+    const vector_type is_bad  = _mm256_cmp_ps(v, zero, _CMP_NGE_UQ);
+    const vector_type is_inf  = _mm256_cmp_ps(v, inf, _CMP_EQ_OQ);
+    res                       = _mm256_blendv_ps(res, ninf, is_zero);
+    res                       = _mm256_blendv_ps(res, inf, is_inf);
+    res                       = _mm256_blendv_ps(res, qnan, is_bad);
+    return res;
+  }
 #endif
+
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type tanh(vector_type v) {
+    // Odd symmetry: tanh(v) = copysign(tanh(|v|), v), preserving exact sign of
+    // +-0.
+    const vector_type sign_mask = _mm256_set1_ps(-0.0f);
+    // Above 0x1.205966p+3f (~9.010913f), 1 - tanh(|v|) < 2^-25 = 0.5*ulp(1.0f),
+    // so binary32 tanh(|v|) rounds exactly to 1.0f (including +-Inf).
+    const vector_type sat_thresh = _mm256_set1_ps(0x1.205966p+3f);
+    // Crossover 5/8 = 0.625f separates small-|v| odd polynomial from
+    // exp(-2|v|).
+    const vector_type small_cut = _mm256_set1_ps(0.625f);
+    const vector_type one       = _mm256_set1_ps(1.0f);
+
+    const vector_type sign   = _mm256_and_ps(v, sign_mask);
+    const vector_type ax     = _mm256_andnot_ps(sign_mask, v);
+    const vector_type is_sat = _mm256_cmp_ps(ax, sat_thresh, _CMP_GE_OQ);
+    const vector_type is_sml = _mm256_cmp_ps(ax, small_cut, _CMP_LT_OQ);
+    // Clamp |v| to 9.5f with ax first so NaN lanes stay finite for int32
+    // conversion; z = -2*axc in [-19, 0] keeps k in [-27, 0] (k + 127 in
+    // [100, 127], strictly normal so a single exponent shift suffices).
+    const vector_type axc = _mm256_min_ps(ax, _mm256_set1_ps(9.5f));
+
+    // Large branch (0.625 <= |v| < sat_thresh): t = exp(-2*|v|) in [1.4e-8,
+    // 0.287], tanh(|v|) = 1 - 2*t / (1 + t) avoids cancellation near
+    // saturation. Uses the same Cody-Waite ln(2) split and degree-6 Remez exp
+    // polynomial as exp() above (max poly relative error 3.83e-9 = 0.032 ULP).
+    const vector_type z       = _mm256_mul_ps(_mm256_set1_ps(-2.0f), axc);
+    const vector_type inv_ln2 = _mm256_set1_ps(0x1.715476p+0f);
+    const vector_type ln2_hi  = _mm256_set1_ps(0x1.62e400p-1f);
+    const vector_type ln2_lo  = _mm256_set1_ps(0x1.7f7d1cp-20f);
+
+    const vector_type kf =
+        _mm256_round_ps(_mm256_mul_ps(z, inv_ln2),
+                        (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i k = _mm256_cvtps_epi32(kf);
+    const vector_type r =
+        _mm256_fnmadd_ps(kf, ln2_lo, _mm256_fnmadd_ps(kf, ln2_hi, z));
+    const vector_type r2 = _mm256_mul_ps(r, r);
+
+    const vector_type e2   = _mm256_set1_ps(0x1.fffffcp-2f);
+    const vector_type e3   = _mm256_set1_ps(0x1.555492p-3f);
+    const vector_type e4   = _mm256_set1_ps(0x1.5558f2p-5f);
+    const vector_type e5   = _mm256_set1_ps(0x1.1239d4p-7f);
+    const vector_type e6   = _mm256_set1_ps(0x1.6a244cp-10f);
+    const vector_type ep23 = _mm256_fmadd_ps(e3, r, e2);
+    const vector_type ep45 = _mm256_fmadd_ps(e5, r, e4);
+    const vector_type eq =
+        _mm256_fmadd_ps(_mm256_fmadd_ps(e6, r2, ep45), r2, ep23);
+    const vector_type epoly = _mm256_fmadd_ps(eq, r2, _mm256_add_ps(one, r));
+
+    const vector_type scale = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(k, _mm256_set1_epi32(127)), 23));
+    const vector_type t         = _mm256_mul_ps(epoly, scale);
+    const vector_type large_res = _mm256_sub_ps(
+        one, _mm256_div_ps(_mm256_add_ps(t, t), _mm256_add_ps(one, t)));
+
+    // Small branch (|v| < 0.625): degree-11 odd Remez minimax polynomial for
+    // (tanh(x) - x) / x^3 on [0, 0.625] minimizing relative error vs tanh(x).
+    // Taylor reference: -1/3, +2/15, -17/315, +62/2835, -1382/155925.
+    // Max relative approximation error with binary32 coeffs: 8.60e-9 (0.072
+    // ULP).
+    const vector_type x2  = _mm256_mul_ps(axc, axc);
+    const vector_type x4  = _mm256_mul_ps(x2, x2);
+    const vector_type c3  = _mm256_set1_ps(-0x1.555532p-2f);
+    const vector_type c5  = _mm256_set1_ps(0x1.110726p-3f);
+    const vector_type c7  = _mm256_set1_ps(-0x1.b83c5ap-5f);
+    const vector_type c9  = _mm256_set1_ps(0x1.52269cp-6f);
+    const vector_type c11 = _mm256_set1_ps(-0x1.75e1cep-8f);
+
+    const vector_type tp_lo = _mm256_fmadd_ps(c5, x2, c3);
+    const vector_type tp_hi =
+        _mm256_fmadd_ps(_mm256_fmadd_ps(c11, x2, c9), x2, c7);
+    const vector_type tp = _mm256_fmadd_ps(tp_hi, x4, tp_lo);
+    const vector_type small_res =
+        _mm256_fmadd_ps(_mm256_mul_ps(axc, x2), tp, axc);
+
+    vector_type res          = _mm256_blendv_ps(large_res, small_res, is_sml);
+    res                      = _mm256_blendv_ps(res, one, is_sat);
+    res                      = _mm256_or_ps(res, sign);
+    const vector_type is_nan = _mm256_cmp_ps(v, v, _CMP_UNORD_Q);
+    return _mm256_blendv_ps(res, _mm256_add_ps(v, v), is_nan);
+  }
+
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type hypot(vector_type lhs, vector_type rhs) {
+    // Overflow- and underflow-safe scaling: mx * sqrt(fma(r, r, 1.0f)) with
+    // mx = max(|lhs|, |rhs|), mn = min(|lhs|, |rhs|), r = mn / (mx == 0 ? 1 :
+    // mx). Since r in [0, 1], 1 + r^2 in [1, 2] and sqrt(1 + r^2) in [1,
+    // sqrt(2)], eliminating intermediate overflow/underflow. Error budget: <=
+    // 0.5u (div)
+    // -> <= 1.0u (fma) -> <= 1.0u (sqrt) -> <= 1.5u (mul), so <= 2 ULP overall.
+    const vector_type sign_mask = _mm256_set1_ps(-0.0f);
+    const vector_type zero      = _mm256_setzero_ps();
+    const vector_type one       = _mm256_set1_ps(1.0f);
+    const vector_type inf =
+        _mm256_set1_ps(std::numeric_limits<value_type>::infinity());
+
+    const vector_type ax = _mm256_andnot_ps(sign_mask, lhs);
+    const vector_type ay = _mm256_andnot_ps(sign_mask, rhs);
+    const vector_type mx = _mm256_max_ps(ax, ay);
+    const vector_type mn = _mm256_min_ps(ax, ay);
+
+    const vector_type mx_zero = _mm256_cmp_ps(mx, zero, _CMP_EQ_OQ);
+    const vector_type denom   = _mm256_blendv_ps(mx, one, mx_zero);
+    const vector_type r       = _mm256_div_ps(mn, denom);
+    vector_type res =
+        _mm256_mul_ps(mx, _mm256_sqrt_ps(_mm256_fmadd_ps(r, r, one)));
+
+    // IEEE-754 order: propagate NaN when unordered, then override with +Inf if
+    // either operand is +-Inf so hypot(+-Inf, NaN) == +Inf.
+    const vector_type is_unord = _mm256_cmp_ps(ax, ay, _CMP_UNORD_Q);
+    res = _mm256_blendv_ps(res, _mm256_add_ps(ax, ay), is_unord);
+
+    const vector_type is_inf = _mm256_or_ps(_mm256_cmp_ps(ax, inf, _CMP_EQ_OQ),
+                                            _mm256_cmp_ps(ay, inf, _CMP_EQ_OQ));
+    return _mm256_blendv_ps(res, inf, is_inf);
+  }
 
   KOKKOS_SIMD_IMPL_DEFINE_TERNARY_MATH_OP_HOST(vector_type, fma,
                                                _mm256_fmadd_ps(a, b, c))

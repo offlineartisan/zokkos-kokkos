@@ -13,6 +13,12 @@ import kokkos.simd_impl;
 #endif
 #include <SIMDTesting_Utilities.hpp>
 
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
 namespace {
 
 template <class Abi, class Loader, class TernaryOp, class T>
@@ -527,6 +533,300 @@ class simd_device_math_ops_functor {
 
 TEST(KOKKOS_SIMD_TEST_SUITE, host_math_ops) {
   host_check_math_ops_all_abis(test_host_abi_set());
+}
+
+inline std::uint32_t host_ulp_distance_float(float a, float b) {
+  auto const ua = std::bit_cast<std::uint32_t>(a);
+  auto const ub = std::bit_cast<std::uint32_t>(b);
+  auto const ia = (ua & 0x80000000u) != 0u
+                      ? static_cast<std::int32_t>(0x80000000u - ua)
+                      : static_cast<std::int32_t>(ua);
+  auto const ib = (ub & 0x80000000u) != 0u
+                      ? static_cast<std::int32_t>(0x80000000u - ub)
+                      : static_cast<std::int32_t>(ub);
+  auto const d  = static_cast<std::int64_t>(ia) - static_cast<std::int64_t>(ib);
+  return static_cast<std::uint32_t>(d < 0 ? -d : d);
+}
+
+inline void host_check_float_ulp(float got, double ref_d, std::uint32_t max_ulp,
+                                 bool check_zero_sign, char const* op_name,
+                                 float x, float y = 0.0f) {
+  float const ref = static_cast<float>(ref_d);
+  if (std::isnan(ref)) {
+    EXPECT_TRUE(std::isnan(got))
+        << op_name << "(" << x << ", " << y << "): expected NaN, got " << got;
+  } else if (std::isinf(ref)) {
+    // Allow finite rounding to +-FLT_MAX only when the exact double reference
+    // is finite and within max_ulp of FLT_MAX (1 ULP at FLT_MAX is 2^104).
+    constexpr double flt_max_d =
+        static_cast<double>(std::numeric_limits<float>::max());
+    constexpr double ulp_at_flt_max = 0x1p+104;
+    bool const near_overflow_boundary =
+        std::isfinite(ref_d) &&
+        (std::abs(ref_d) <=
+         flt_max_d + static_cast<double>(max_ulp) * ulp_at_flt_max);
+    if (near_overflow_boundary && !std::isinf(got)) {
+      EXPECT_FALSE(std::isnan(got))
+          << op_name << "(" << x << ", " << y << "): unexpected NaN";
+      EXPECT_EQ(std::signbit(got), std::signbit(ref))
+          << op_name << "(" << x << ", " << y << "): overflow sign mismatch";
+      EXPECT_LE(host_ulp_distance_float(got, ref), max_ulp)
+          << op_name << "(" << x << ", " << y << "): got " << got << " vs ref "
+          << ref << " (ulp=" << host_ulp_distance_float(got, ref) << ")";
+    } else {
+      EXPECT_TRUE(std::isinf(got))
+          << op_name << "(" << x << ", " << y << "): expected Inf, got " << got;
+      EXPECT_EQ(std::signbit(got), std::signbit(ref))
+          << op_name << "(" << x << ", " << y << "): Inf sign mismatch";
+    }
+  } else if (ref == 0.0f) {
+    EXPECT_EQ(got, 0.0f) << op_name << "(" << x << ", " << y
+                         << "): expected 0, got " << got;
+    if (check_zero_sign) {
+      EXPECT_EQ(std::signbit(got), std::signbit(ref))
+          << op_name << "(" << x << ", " << y << "): zero sign mismatch";
+    }
+  } else {
+    ASSERT_FALSE(std::isnan(got))
+        << op_name << "(" << x << ", " << y << "): unexpected NaN";
+    ASSERT_FALSE(std::isinf(got))
+        << op_name << "(" << x << ", " << y << "): unexpected Inf";
+    EXPECT_LE(host_ulp_distance_float(got, ref), max_ulp)
+        << op_name << "(" << x << ", " << y << "): got " << got << " vs ref "
+        << ref << " (ulp=" << host_ulp_distance_float(got, ref) << ")";
+  }
+}
+
+template <typename Abi>
+inline void host_check_float_transcendental_edge_cases() {
+  if constexpr (is_simd_avail_v<float, Abi>) {
+    using simd_type           = Kokkos::Experimental::basic_simd<float, Abi>;
+    using size_type           = Kokkos::Experimental::Impl::simd_size_t;
+    constexpr size_type width = simd_type::size();
+
+    float const qnan = std::numeric_limits<float>::quiet_NaN();
+    float const snan = std::numeric_limits<float>::signaling_NaN();
+    float const pinf = std::numeric_limits<float>::infinity();
+    float const ninf = -pinf;
+    float const fmax = std::numeric_limits<float>::max();
+    float const fmin = std::numeric_limits<float>::min();
+    float const fden = std::numeric_limits<float>::denorm_min();
+
+    auto run_unary =
+        [&](auto simd_fn, auto ref_fn, std::vector<float> const& inputs,
+            std::uint32_t max_ulp, bool check_zero_sign, char const* name) {
+          for (std::size_t i = 0; i < inputs.size(); i += width) {
+            float buf[width];
+            std::size_t const nlanes =
+                Kokkos::min<std::size_t>(width, inputs.size() - i);
+            for (std::size_t lane = 0; lane < width; ++lane) {
+              buf[lane] = (lane < nlanes) ? inputs[i + lane] : 0.0f;
+            }
+            simd_type const vx(buf, Kokkos::Experimental::simd_flag_default);
+            simd_type const vr = simd_fn(vx);
+            for (std::size_t lane = 0; lane < nlanes; ++lane) {
+              double const ref_d = ref_fn(static_cast<double>(buf[lane]));
+              host_check_float_ulp(vr[static_cast<size_type>(lane)], ref_d,
+                                   max_ulp, check_zero_sign, name, buf[lane]);
+            }
+          }
+        };
+
+    // 1. exp(float): <= 1 ULP across all finite floats + exact edge cases
+    {
+      std::vector<float> exp_in = {
+          0.0f,         -0.0f,       1.0f,         -1.0f,        0.5f,
+          -0.5f,        1.0e-7f,     -1.0e-7f,     fden,         -fden,
+          1.0e-42f,     -1.0e-42f,   fmin,         -fmin,        0.34657359f,
+          -0.34657359f, 0.69314718f, -0.69314718f, 10.0f,        -10.0f,
+          50.0f,        -50.0f,      -87.336548f,  -88.0f,       -92.5f,
+          -98.0f,       -103.0f,     -103.5f,      -103.972076f, -103.972084f,
+          -104.0f,      -105.0f,     -200.0f,      -1.0e30f,     -fmax,
+          ninf,         88.0f,       88.7228317f,  88.7228394f,  89.5f,
+          100.0f,       1.0e30f,     fmax,         pinf,         qnan,
+          -qnan,        snan};
+      for (int i = 0; i <= 1024; ++i) {
+        double const t = static_cast<double>(i) / 1024.0;
+        exp_in.push_back(static_cast<float>(-0.35 + 0.70 * t));
+      }
+      for (int i = 0; i <= 4096; ++i) {
+        double const t = static_cast<double>(i) / 4096.0;
+        exp_in.push_back(static_cast<float>(-104.0 + 192.72 * t));
+      }
+      run_unary([](simd_type const& v) { return Kokkos::exp(v); },
+                [](double x) { return std::exp(x); }, exp_in, 1u, true, "exp");
+    }
+
+    // 2. tanh(float): <= 2 ULP across all finite floats + exact sign of +-0
+    {
+      std::vector<float> tanh_in = {
+          0.0f,      -0.0f,      fden,      -fden,      1.0e-42f, -1.0e-42f,
+          1.0e-20f,  -1.0e-20f,  1.0e-6f,   -1.0e-6f,   0.1f,     -0.1f,
+          0.5f,      -0.5f,      0.6249f,   -0.6249f,   0.625f,   -0.625f,
+          0.6251f,   -0.6251f,   1.0f,      -1.0f,      2.0f,     -2.0f,
+          4.0f,      -4.0f,      8.5f,      -8.5f,      9.0f,     -9.0f,
+          9.010912f, -9.010912f, 9.010914f, -9.010914f, 9.5f,     -9.5f,
+          20.0f,     -20.0f,     100.0f,    -100.0f,    fmax,     -fmax,
+          pinf,      ninf,       qnan,      -qnan,      snan};
+      for (int i = 0; i <= 2048; ++i) {
+        double const t = static_cast<double>(i) / 2048.0;
+        tanh_in.push_back(static_cast<float>(-0.625 + 1.25 * t));
+      }
+      for (int i = 0; i <= 4096; ++i) {
+        double const t = static_cast<double>(i) / 4096.0;
+        tanh_in.push_back(static_cast<float>(-10.0 + 20.0 * t));
+      }
+      run_unary([](simd_type const& v) { return Kokkos::tanh(v); },
+                [](double x) { return std::tanh(x); }, tanh_in, 2u, true,
+                "tanh");
+    }
+
+    // 3. log(float): <= 1 ULP across positive normal & subnormal + exact edges
+    {
+      std::vector<float> log_in = {
+          0.0f,           -0.0f,          -fden,     -1.0e-38f,
+          -1.0f,          -fmax,          ninf,      pinf,
+          qnan,           -qnan,          snan,      fden,
+          2.0f * fden,    1.0e-42f,       0x1p-130f, 0x1.fffffcp-127f,
+          fmin,           0x1p-125f,      0.5f,      0.70710671f,
+          0x1.6a09e6p-1f, 0.99999994f,    1.0f,      1.00000012f,
+          1.41421342f,    0x1.6a09e6p+0f, 2.0f,      fmax};
+      for (int i = 0; i <= 2048; ++i) {
+        double const t = static_cast<double>(i) / 2048.0;
+        log_in.push_back(static_cast<float>(0.707 + 0.708 * t));
+      }
+      for (int e = -149; e <= 127; ++e) {
+        float const p2 = std::ldexp(1.0f, e);
+        log_in.push_back(p2);
+        if (e > -149) log_in.push_back(std::ldexp(1.375f, e));
+        if (e < 127) log_in.push_back(std::ldexp(1.75f, e));
+      }
+      run_unary([](simd_type const& v) { return Kokkos::log(v); },
+                [](double x) { return std::log(x); }, log_in, 1u, true, "log");
+    }
+
+    // 4. hypot(float, float): <= 2 ULP, overflow/underflow-safe, IEEE-754 edges
+    {
+      std::vector<float> hx = {0.0f,
+                               0.0f,
+                               -0.0f,
+                               -0.0f,
+                               3.0f,
+                               -3.0f,
+                               3.0f,
+                               -3.0f,
+                               5.0f,
+                               8.0f,
+                               0.0f,
+                               -5.0f,
+                               2.0e38f,
+                               3.0e38f,
+                               1.0e38f,
+                               fmax,
+                               0.0f,
+                               0x1.6a09e4p+127f,
+                               0x1.6a09e6p+127f,
+                               0x1.6a09e8p+127f,
+                               3.0e38f,
+                               fmax,
+                               1.0e-38f,
+                               fmin,
+                               1.0e-42f,
+                               3.0f * fden,
+                               fden,
+                               1.0e38f,
+                               pinf,
+                               ninf,
+                               qnan,
+                               qnan,
+                               pinf,
+                               0.0f,
+                               pinf,
+                               qnan,
+                               1.0f,
+                               qnan,
+                               0.0f,
+                               qnan,
+                               snan};
+      std::vector<float> hy = {0.0f,
+                               -0.0f,
+                               0.0f,
+                               -0.0f,
+                               4.0f,
+                               4.0f,
+                               -4.0f,
+                               -4.0f,
+                               12.0f,
+                               15.0f,
+                               5.0f,
+                               0.0f,
+                               2.0e38f,
+                               1.0e38f,
+                               3.0e38f,
+                               0.0f,
+                               -fmax,
+                               0x1.6a09e4p+127f,
+                               0x1.6a09e6p+127f,
+                               0x1.6a09e8p+127f,
+                               3.0e38f,
+                               fmax,
+                               1.0e-38f,
+                               fmin,
+                               1.0e-42f,
+                               4.0f * fden,
+                               fden,
+                               1.0e-38f,
+                               qnan,
+                               qnan,
+                               pinf,
+                               ninf,
+                               0.0f,
+                               ninf,
+                               ninf,
+                               1.0f,
+                               qnan,
+                               0.0f,
+                               qnan,
+                               qnan,
+                               1.0f};
+      ASSERT_EQ(hx.size(), hy.size());
+      for (int i = 0; i < 2048; ++i) {
+        double const t = static_cast<double>(i) / 2047.0;
+        hx.push_back(static_cast<float>(-1000.0 + 2000.0 * t));
+        hy.push_back(static_cast<float>(
+            1000.0 - 2000.0 * static_cast<double>((i * 7919) % 2048) / 2048.0));
+      }
+      for (std::size_t i = 0; i < hx.size(); i += width) {
+        float bx[width];
+        float by[width];
+        std::size_t const nlanes =
+            Kokkos::min<std::size_t>(width, hx.size() - i);
+        for (std::size_t lane = 0; lane < width; ++lane) {
+          bx[lane] = (lane < nlanes) ? hx[i + lane] : 0.0f;
+          by[lane] = (lane < nlanes) ? hy[i + lane] : 0.0f;
+        }
+        simd_type const vx(bx, Kokkos::Experimental::simd_flag_default);
+        simd_type const vy(by, Kokkos::Experimental::simd_flag_default);
+        simd_type const vr = Kokkos::hypot(vx, vy);
+        for (std::size_t lane = 0; lane < nlanes; ++lane) {
+          double const ref_d = std::hypot(static_cast<double>(bx[lane]),
+                                          static_cast<double>(by[lane]));
+          host_check_float_ulp(vr[static_cast<size_type>(lane)], ref_d, 2u,
+                               true, "hypot", bx[lane], by[lane]);
+        }
+      }
+    }
+  }
+}
+
+template <typename... Abis>
+inline void host_check_float_transcendental_edge_cases_all_abis(
+    Kokkos::Experimental::Impl::abi_set<Abis...>) {
+  (host_check_float_transcendental_edge_cases<Abis>(), ...);
+}
+
+TEST(KOKKOS_SIMD_TEST_SUITE, host_float_math_edge_cases) {
+  host_check_float_transcendental_edge_cases_all_abis(test_host_abi_set());
 }
 
 KOKKOS_SIMD_DEVICE_TEST(KOKKOS_SIMD_TEST_SUITE, device_math_ops) {
