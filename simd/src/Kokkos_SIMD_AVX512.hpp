@@ -566,6 +566,15 @@ exp(Experimental::basic_simd<
 
 KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
     double, Experimental::simd_abi::avx512_fixed_size<8>>
+exp2(Experimental::basic_simd<
+     double, Experimental::simd_abi::avx512_fixed_size<8>> const& a) {
+  return Experimental::basic_simd<double,
+                                  Experimental::simd_abi::avx512_fixed_size<8>>(
+      _mm512_exp2_pd(static_cast<__m512d>(a)));
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>>
 log(Experimental::basic_simd<
     double, Experimental::simd_abi::avx512_fixed_size<8>> const& a) {
   return Experimental::basic_simd<double,
@@ -573,7 +582,456 @@ log(Experimental::basic_simd<
       _mm512_log_pd(static_cast<__m512d>(a)));
 }
 
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>>
+log2(Experimental::basic_simd<
+     double, Experimental::simd_abi::avx512_fixed_size<8>> const& a) {
+  return Experimental::basic_simd<double,
+                                  Experimental::simd_abi::avx512_fixed_size<8>>(
+      _mm512_log2_pd(static_cast<__m512d>(a)));
+}
+
+#else
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>>
+exp(Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>> const& a) {
+  __m512d const v = static_cast<__m512d>(a);
+  // Clamp domain to [-746, 710]: below -1075*ln(2) (~-745.133), exp(v) <
+  // 2^-1075 rounds to +0; above 1024*ln(2) (~709.783), exp(v) > DBL_MAX
+  // overflows to +Inf. v is passed second so NaN lanes propagate through
+  // min/max, roundscale, and scalef without extra masking.
+  __m512d const lo = _mm512_set1_pd(-746.0);
+  __m512d const hi = _mm512_set1_pd(710.0);
+  __m512d const xc = _mm512_min_pd(hi, _mm512_max_pd(lo, v));
+
+  // Cody-Waite range reduction: xc = k * ln(2) + r, |r| <= ln(2)/2 (~0.3466).
+  // ln2_hi holds the top 32 significant bits of ln(2) (21 trailing zero bits),
+  // so k * ln2_hi is exact in binary64 for |k| <= 2^21; ln2_lo = ln(2) - ln2_hi
+  // leaves residual < 1.4e-27 (< 2e-11 ULP across |k| <= 1076).
+  __m512d const inv_ln2 = _mm512_set1_pd(0x1.71547652b82fep+0);
+  __m512d const ln2_hi  = _mm512_set1_pd(0x1.62e42ffp-1);
+  __m512d const ln2_lo  = _mm512_set1_pd(-0x1.718432a1b0e26p-35);
+
+  __m512d const kf =
+      _mm512_roundscale_pd(_mm512_mul_pd(xc, inv_ln2),
+                           (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+  __m512d const r =
+      _mm512_fnmadd_pd(kf, ln2_lo, _mm512_fnmadd_pd(kf, ln2_hi, xc));
+  __m512d const r2 = _mm512_mul_pd(r, r);
+  __m512d const r4 = _mm512_mul_pd(r2, r2);
+
+  // Degree-12 Remez minimax polynomial for (exp(r) - 1 - r) / r^2 on
+  // [-ln(2)/2, ln(2)/2] minimizing relative error vs exp(r).
+  // Max relative approximation error with binary64 coeffs: 7.16e-19 (0.0065
+  // ULP).
+  __m512d const c2  = _mm512_set1_pd(0x1p-1);
+  __m512d const c3  = _mm512_set1_pd(0x1.555555555555bp-3);
+  __m512d const c4  = _mm512_set1_pd(0x1.5555555555503p-5);
+  __m512d const c5  = _mm512_set1_pd(0x1.111111110ec65p-7);
+  __m512d const c6  = _mm512_set1_pd(0x1.6c16c16c30439p-10);
+  __m512d const c7  = _mm512_set1_pd(0x1.a01a01b37b43bp-13);
+  __m512d const c8  = _mm512_set1_pd(0x1.a01a01369f9a2p-16);
+  __m512d const c9  = _mm512_set1_pd(0x1.71ddf02859008p-19);
+  __m512d const c10 = _mm512_set1_pd(0x1.27e5b4337b3a6p-22);
+  __m512d const c11 = _mm512_set1_pd(0x1.af6bda7b8afd2p-26);
+  __m512d const c12 = _mm512_set1_pd(0x1.1e3d35f4ae3adp-29);
+
+  __m512d const p23   = _mm512_fmadd_pd(c3, r, c2);
+  __m512d const p45   = _mm512_fmadd_pd(c5, r, c4);
+  __m512d const p67   = _mm512_fmadd_pd(c7, r, c6);
+  __m512d const p89   = _mm512_fmadd_pd(c9, r, c8);
+  __m512d const p1011 = _mm512_fmadd_pd(c11, r, c10);
+  __m512d const q_lo  = _mm512_fmadd_pd(p45, r2, p23);
+  __m512d const q_mid = _mm512_fmadd_pd(p89, r2, p67);
+  __m512d const q_hi  = _mm512_fmadd_pd(c12, r2, p1011);
+  __m512d const q = _mm512_fmadd_pd(_mm512_fmadd_pd(q_hi, r4, q_mid), r4, q_lo);
+
+  // Evaluate r + q*r^2 before adding 1.0 so negative r retains full precision
+  // prior to the final addition, preserving strict monotonicity.
+  __m512d const poly =
+      _mm512_add_pd(_mm512_fmadd_pd(q, r2, r), _mm512_set1_pd(1.0));
+
+  // Hardware scaling by 2^kf handles normals, subnormals, underflow to +0, and
+  // overflow to +Inf with exact IEEE-754 rounding (<= 1 ULP).
+  return Experimental::basic_simd<double,
+                                  Experimental::simd_abi::avx512_fixed_size<8>>(
+      _mm512_scalef_pd(poly, kf));
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>>
+exp2(Experimental::basic_simd<
+     double, Experimental::simd_abi::avx512_fixed_size<8>> const& a) {
+  __m512d const v = static_cast<__m512d>(a);
+  // Clamp domain to [-1076, 1025]: below -1075, 2^v rounds to +0; at/above
+  // 1024, 2^v overflows to +Inf. v is passed second so NaN lanes propagate.
+  __m512d const lo = _mm512_set1_pd(-1076.0);
+  __m512d const hi = _mm512_set1_pd(1025.0);
+  __m512d const xc = _mm512_min_pd(hi, _mm512_max_pd(lo, v));
+
+  // Exact range reduction: xc = k + r with |r| <= 0.5; integer inputs yield
+  // r == 0 and bit-exact 2^k.
+  __m512d const kf =
+      _mm512_roundscale_pd(xc, (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+  __m512d const r  = _mm512_sub_pd(xc, kf);
+  __m512d const r2 = _mm512_mul_pd(r, r);
+  __m512d const r4 = _mm512_mul_pd(r2, r2);
+
+  // Degree-12 Remez minimax polynomial for (2^r - 1 - ln(2)*r) / r^2 on
+  // [-0.5, 0.5] with double-double linear term (c1_hi + c1_lo) * r.
+  // Max relative approximation error with binary64 coeffs: 2.13e-18 (0.019
+  // ULP).
+  __m512d const c1_hi = _mm512_set1_pd(0x1.62e42fefa39efp-1);
+  __m512d const c1_lo = _mm512_set1_pd(0x1.abc9e3b39803fp-56);
+  __m512d const c2    = _mm512_set1_pd(0x1.ebfbdff82c58fp-3);
+  __m512d const c3    = _mm512_set1_pd(0x1.c6b08d704a0c8p-5);
+  __m512d const c4    = _mm512_set1_pd(0x1.3b2ab6fba4e2bp-7);
+  __m512d const c5    = _mm512_set1_pd(0x1.5d87fe78a384p-10);
+  __m512d const c6    = _mm512_set1_pd(0x1.430912f8831a5p-13);
+  __m512d const c7    = _mm512_set1_pd(0x1.ffcbfc70614c9p-17);
+  __m512d const c8    = _mm512_set1_pd(0x1.62c021e06f683p-20);
+  __m512d const c9    = _mm512_set1_pd(0x1.b524e58e435cbp-24);
+  __m512d const c10   = _mm512_set1_pd(0x1.e4d08006742bp-28);
+  __m512d const c11   = _mm512_set1_pd(0x1.e9f60ce18cc0bp-32);
+  __m512d const c12   = _mm512_set1_pd(0x1.c2a7c0a3459edp-36);
+
+  __m512d const p23   = _mm512_fmadd_pd(c3, r, c2);
+  __m512d const p45   = _mm512_fmadd_pd(c5, r, c4);
+  __m512d const p67   = _mm512_fmadd_pd(c7, r, c6);
+  __m512d const p89   = _mm512_fmadd_pd(c9, r, c8);
+  __m512d const p1011 = _mm512_fmadd_pd(c11, r, c10);
+  __m512d const q_lo  = _mm512_fmadd_pd(p45, r2, p23);
+  __m512d const q_mid = _mm512_fmadd_pd(p89, r2, p67);
+  __m512d const q_hi  = _mm512_fmadd_pd(c12, r2, p1011);
+  __m512d const q = _mm512_fmadd_pd(_mm512_fmadd_pd(q_hi, r4, q_mid), r4, q_lo);
+
+  __m512d const rem = _mm512_fmadd_pd(r, c1_lo, _mm512_mul_pd(q, r2));
+  __m512d const poly =
+      _mm512_add_pd(_mm512_fmadd_pd(r, c1_hi, rem), _mm512_set1_pd(1.0));
+  return Experimental::basic_simd<double,
+                                  Experimental::simd_abi::avx512_fixed_size<8>>(
+      _mm512_scalef_pd(poly, kf));
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>>
+log(Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>> const& a) {
+  __m512d const v    = static_cast<__m512d>(a);
+  __m512d const zero = _mm512_setzero_pd();
+  __m512d const one  = _mm512_set1_pd(1.0);
+  __m512d const inf  = _mm512_set1_pd(std::numeric_limits<double>::infinity());
+  __m512d const ninf = _mm512_set1_pd(-std::numeric_limits<double>::infinity());
+  __m512d const qnan = _mm512_set1_pd(std::numeric_limits<double>::quiet_NaN());
+
+  // Hardware mantissa/exponent split handles positive normals and subnormals
+  // natively without branches. _MM_MANT_NORM_p75_1p5 maps [1.5, 2) to [0.75, 1)
+  // by halving, so increment e whenever m < 1.0 to preserve v = m * 2^e.
+  __m512d const m =
+      _mm512_getmant_pd(v, _MM_MANT_NORM_p75_1p5, _MM_MANT_SIGN_zero);
+  __m512d e             = _mm512_getexp_pd(v);
+  __mmask8 const lt_one = _mm512_cmp_pd_mask(m, one, _CMP_LT_OQ);
+  e                     = _mm512_mask_add_pd(e, lt_one, e, one);
+
+  // f = m - 1 in [-0.25, 0.5) is exact by Sterbenz's lemma; s = f / (m + 1)
+  // lies in [-1/7, 0.2] so s^2 <= 0.04 and ln(m) = f + s * (s^2 * P(s^2) - f).
+  __m512d const f  = _mm512_sub_pd(m, one);
+  __m512d const s  = _mm512_div_pd(f, _mm512_add_pd(m, one));
+  __m512d const s2 = _mm512_mul_pd(s, s);
+  __m512d const s4 = _mm512_mul_pd(s2, s2);
+  __m512d const s8 = _mm512_mul_pd(s4, s4);
+
+  // Degree-7 Remez minimax polynomial in s^2 (odd degree 17 in s) for
+  // (ln((1 + s) / (1 - s)) - 2*s) / s^3 on s^2 in [0, 0.04].
+  // Max relative approximation error with binary64 coeffs: 4.22e-19 (0.0038
+  // ULP).
+  __m512d const c3  = _mm512_set1_pd(0x1.555555555554fp-1);
+  __m512d const c5  = _mm512_set1_pd(0x1.999999999c0ccp-2);
+  __m512d const c7  = _mm512_set1_pd(0x1.24924921ee4c7p-2);
+  __m512d const c9  = _mm512_set1_pd(0x1.c71c74870d96ap-3);
+  __m512d const c11 = _mm512_set1_pd(0x1.745c4cdd0af13p-3);
+  __m512d const c13 = _mm512_set1_pd(0x1.3b358028eb307p-3);
+  __m512d const c15 = _mm512_set1_pd(0x1.0dcfc7395acadp-3);
+  __m512d const c17 = _mm512_set1_pd(0x1.1b65800716fa9p-3);
+
+  __m512d const p01 = _mm512_fmadd_pd(c5, s2, c3);
+  __m512d const p23 = _mm512_fmadd_pd(c9, s2, c7);
+  __m512d const p45 = _mm512_fmadd_pd(c13, s2, c11);
+  __m512d const p67 = _mm512_fmadd_pd(c17, s2, c15);
+  __m512d const lo  = _mm512_fmadd_pd(p23, s4, p01);
+  __m512d const hi  = _mm512_fmadd_pd(p67, s4, p45);
+  __m512d const p   = _mm512_fmadd_pd(hi, s8, lo);
+
+  // FastTwoSum(e * ln2_hi, f) is exact for all integer e and f in [-0.25, 0.5]
+  // because |e * ln2_hi| >= ln2_hi > 0.5 >= |f| for e != 0 and t_lo == 0 for
+  // e == 0, keeping total error <= 1 ULP and strictly monotonic everywhere.
+  __m512d const ln2_hi = _mm512_set1_pd(0x1.62e42ffp-1);
+  __m512d const ln2_lo = _mm512_set1_pd(-0x1.718432a1b0e26p-35);
+  __m512d const eh     = _mm512_mul_pd(e, ln2_hi);
+  __m512d const t_hi   = _mm512_add_pd(eh, f);
+  __m512d const t_lo   = _mm512_sub_pd(f, _mm512_sub_pd(t_hi, eh));
+  __m512d const corr =
+      _mm512_fmadd_pd(s, _mm512_fmsub_pd(s2, p, f), _mm512_mul_pd(e, ln2_lo));
+  __m512d res = _mm512_add_pd(t_hi, _mm512_add_pd(t_lo, corr));
+
+  // IEEE-754 special values: log(+-0) = -Inf, log(+Inf) = +Inf,
+  // log(v < 0 or NaN) = qNaN (_CMP_NGE_UQ matches strictly negative and NaN).
+  __mmask8 const is_zero = _mm512_cmp_pd_mask(v, zero, _CMP_EQ_OQ);
+  __mmask8 const is_inf  = _mm512_cmp_pd_mask(v, inf, _CMP_EQ_OQ);
+  __mmask8 const is_bad  = _mm512_cmp_pd_mask(v, zero, _CMP_NGE_UQ);
+  res                    = _mm512_mask_mov_pd(res, is_zero, ninf);
+  res                    = _mm512_mask_mov_pd(res, is_inf, inf);
+  res                    = _mm512_mask_mov_pd(res, is_bad, qnan);
+  return Experimental::basic_simd<double,
+                                  Experimental::simd_abi::avx512_fixed_size<8>>(
+      res);
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>>
+log2(Experimental::basic_simd<
+     double, Experimental::simd_abi::avx512_fixed_size<8>> const& a) {
+  __m512d const v    = static_cast<__m512d>(a);
+  __m512d const zero = _mm512_setzero_pd();
+  __m512d const one  = _mm512_set1_pd(1.0);
+  __m512d const inf  = _mm512_set1_pd(std::numeric_limits<double>::infinity());
+  __m512d const ninf = _mm512_set1_pd(-std::numeric_limits<double>::infinity());
+  __m512d const qnan = _mm512_set1_pd(std::numeric_limits<double>::quiet_NaN());
+
+  __m512d const m =
+      _mm512_getmant_pd(v, _MM_MANT_NORM_p75_1p5, _MM_MANT_SIGN_zero);
+  __m512d e             = _mm512_getexp_pd(v);
+  __mmask8 const lt_one = _mm512_cmp_pd_mask(m, one, _CMP_LT_OQ);
+  e                     = _mm512_mask_add_pd(e, lt_one, e, one);
+
+  __m512d const f  = _mm512_sub_pd(m, one);
+  __m512d const s  = _mm512_div_pd(f, _mm512_add_pd(m, one));
+  __m512d const s2 = _mm512_mul_pd(s, s);
+  __m512d const s4 = _mm512_mul_pd(s2, s2);
+  __m512d const s8 = _mm512_mul_pd(s4, s4);
+
+  __m512d const c3  = _mm512_set1_pd(0x1.555555555554fp-1);
+  __m512d const c5  = _mm512_set1_pd(0x1.999999999c0ccp-2);
+  __m512d const c7  = _mm512_set1_pd(0x1.24924921ee4c7p-2);
+  __m512d const c9  = _mm512_set1_pd(0x1.c71c74870d96ap-3);
+  __m512d const c11 = _mm512_set1_pd(0x1.745c4cdd0af13p-3);
+  __m512d const c13 = _mm512_set1_pd(0x1.3b358028eb307p-3);
+  __m512d const c15 = _mm512_set1_pd(0x1.0dcfc7395acadp-3);
+  __m512d const c17 = _mm512_set1_pd(0x1.1b65800716fa9p-3);
+
+  __m512d const p01 = _mm512_fmadd_pd(c5, s2, c3);
+  __m512d const p23 = _mm512_fmadd_pd(c9, s2, c7);
+  __m512d const p45 = _mm512_fmadd_pd(c13, s2, c11);
+  __m512d const p67 = _mm512_fmadd_pd(c17, s2, c15);
+  __m512d const lo  = _mm512_fmadd_pd(p23, s4, p01);
+  __m512d const hi  = _mm512_fmadd_pd(p67, s4, p45);
+  __m512d const p   = _mm512_fmadd_pd(hi, s8, lo);
+
+  // Double-double scaling of ln(m) by 1/ln(2), then exact FastTwoSum with e
+  // (|e| >= 1 > 0.722 >= |f_hi| for e != 0; bit-exact for powers of 2).
+  __m512d const inv_ln2_hi = _mm512_set1_pd(0x1.71547652b82fep+0);
+  __m512d const inv_ln2_lo = _mm512_set1_pd(0x1.777d0ffda0d24p-56);
+  __m512d const c          = _mm512_mul_pd(s, _mm512_fmsub_pd(s2, p, f));
+  __m512d const f_hi       = _mm512_mul_pd(inv_ln2_hi, f);
+  __m512d const f_lo       = _mm512_add_pd(
+      _mm512_fmsub_pd(inv_ln2_hi, f, f_hi),
+      _mm512_fmadd_pd(inv_ln2_lo, f, _mm512_mul_pd(inv_ln2_hi, c)));
+
+  __m512d const t_hi = _mm512_add_pd(e, f_hi);
+  __m512d const t_lo = _mm512_sub_pd(f_hi, _mm512_sub_pd(t_hi, e));
+  __m512d res        = _mm512_add_pd(t_hi, _mm512_add_pd(t_lo, f_lo));
+
+  __mmask8 const is_zero = _mm512_cmp_pd_mask(v, zero, _CMP_EQ_OQ);
+  __mmask8 const is_inf  = _mm512_cmp_pd_mask(v, inf, _CMP_EQ_OQ);
+  __mmask8 const is_bad  = _mm512_cmp_pd_mask(v, zero, _CMP_NGE_UQ);
+  res                    = _mm512_mask_mov_pd(res, is_zero, ninf);
+  res                    = _mm512_mask_mov_pd(res, is_inf, inf);
+  res                    = _mm512_mask_mov_pd(res, is_bad, qnan);
+  return Experimental::basic_simd<double,
+                                  Experimental::simd_abi::avx512_fixed_size<8>>(
+      res);
+}
+
 #endif
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>>
+tanh(Experimental::basic_simd<
+     double, Experimental::simd_abi::avx512_fixed_size<8>> const& a) {
+  __m512d const v = static_cast<__m512d>(a);
+  // Odd symmetry: tanh(v) = copysign(tanh(|v|), v), preserving exact sign of
+  // +-0. Pure AVX-512F integer bit ops avoid requiring AVX-512DQ.
+  __m512i const sign_mask =
+      _mm512_set1_epi64(static_cast<long long>(0x8000000000000000ull));
+  // At/above 0x1.30fc1931f09cap+4 (~19.061547465398498), 1 - tanh(|v|) <=
+  // 0.5*ulp(1.0), so binary64 tanh(|v|) saturates exactly to 1.0 (incl. +-Inf).
+  __m512d const sat_thresh = _mm512_set1_pd(0x1.30fc1931f09cap+4);
+  __m512d const small_cut  = _mm512_set1_pd(1.0);
+  __m512d const one        = _mm512_set1_pd(1.0);
+  __m512d const two        = _mm512_set1_pd(2.0);
+
+  __m512i const v_bits = _mm512_castpd_si512(v);
+  __m512i const sign   = _mm512_and_si512(v_bits, sign_mask);
+  __m512d const ax =
+      _mm512_castsi512_pd(_mm512_andnot_si512(sign_mask, v_bits));
+
+  __mmask8 const is_sat = _mm512_cmp_pd_mask(ax, sat_thresh, _CMP_GE_OQ);
+  __mmask8 const is_sml = _mm512_cmp_pd_mask(ax, small_cut, _CMP_LT_OQ);
+  // Pass ax second so NaN lanes propagate naturally to the final result.
+  __m512d const axc = _mm512_min_pd(_mm512_set1_pd(20.0), ax);
+
+  // Large branch (1.0 <= |v| < sat_thresh): u = exp(2*|v|) via Cody-Waite
+  // range reduction, degree-12 Remez polynomial, and _mm512_scalef_pd; then
+  // tanh(|v|) = 1 - 2 / (u + 1), sharing a single hardware division with the
+  // small branch.
+  __m512d const z           = _mm512_add_pd(axc, axc);
+  __m512d const two_inv_ln2 = _mm512_set1_pd(0x1.71547652b82fep+1);
+  __m512d const ln2_hi      = _mm512_set1_pd(0x1.62e42ffp-1);
+  __m512d const ln2_lo      = _mm512_set1_pd(-0x1.718432a1b0e26p-35);
+
+  __m512d const kf =
+      _mm512_roundscale_pd(_mm512_mul_pd(axc, two_inv_ln2),
+                           (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+  __m512d const r =
+      _mm512_fnmadd_pd(kf, ln2_lo, _mm512_fnmadd_pd(kf, ln2_hi, z));
+  __m512d const r2 = _mm512_mul_pd(r, r);
+  __m512d const r4 = _mm512_mul_pd(r2, r2);
+
+  __m512d const e2  = _mm512_set1_pd(0x1p-1);
+  __m512d const e3  = _mm512_set1_pd(0x1.555555555555bp-3);
+  __m512d const e4  = _mm512_set1_pd(0x1.5555555555503p-5);
+  __m512d const e5  = _mm512_set1_pd(0x1.111111110ec65p-7);
+  __m512d const e6  = _mm512_set1_pd(0x1.6c16c16c30439p-10);
+  __m512d const e7  = _mm512_set1_pd(0x1.a01a01b37b43bp-13);
+  __m512d const e8  = _mm512_set1_pd(0x1.a01a01369f9a2p-16);
+  __m512d const e9  = _mm512_set1_pd(0x1.71ddf02859008p-19);
+  __m512d const e10 = _mm512_set1_pd(0x1.27e5b4337b3a6p-22);
+  __m512d const e11 = _mm512_set1_pd(0x1.af6bda7b8afd2p-26);
+  __m512d const e12 = _mm512_set1_pd(0x1.1e3d35f4ae3adp-29);
+
+  __m512d const ep23   = _mm512_fmadd_pd(e3, r, e2);
+  __m512d const ep45   = _mm512_fmadd_pd(e5, r, e4);
+  __m512d const ep67   = _mm512_fmadd_pd(e7, r, e6);
+  __m512d const ep89   = _mm512_fmadd_pd(e9, r, e8);
+  __m512d const ep1011 = _mm512_fmadd_pd(e11, r, e10);
+  __m512d const eq_lo  = _mm512_fmadd_pd(ep45, r2, ep23);
+  __m512d const eq_mid = _mm512_fmadd_pd(ep89, r2, ep67);
+  __m512d const eq_hi  = _mm512_fmadd_pd(e12, r2, ep1011);
+  __m512d const eq =
+      _mm512_fmadd_pd(_mm512_fmadd_pd(eq_hi, r4, eq_mid), r4, eq_lo);
+  __m512d const epoly = _mm512_add_pd(_mm512_fmadd_pd(eq, r2, r), one);
+  __m512d const u     = _mm512_scalef_pd(epoly, kf);
+  __m512d const d_lrg = _mm512_add_pd(u, one);
+
+  // Small branch (|v| < 1.0): Pade [4/4] rational approximation for
+  // (x - tanh(x)) / x^3 on [0, 1.0]: tanh(x) = x - (x^3 * P(x^2)) / Q(x^2).
+  // Max relative approximation error with binary64 coeffs: 1.67e-17 (0.15 ULP).
+  __m512d const x2 = _mm512_mul_pd(axc, axc);
+  __m512d const x4 = _mm512_mul_pd(x2, x2);
+  __m512d const x3 = _mm512_mul_pd(axc, x2);
+
+  __m512d const p0 = _mm512_set1_pd(0x1.5555555555555p-2);
+  __m512d const p1 = _mm512_set1_pd(0x1.8c06c96818c07p-6);
+  __m512d const p2 = _mm512_set1_pd(0x1.b2e8eed5f1046p-12);
+  __m512d const p3 = _mm512_set1_pd(0x1.d508b0b0ce014p-20);
+  __m512d const p4 = _mm512_set1_pd(0x1.2a8c8d9673c52p-35);
+
+  __m512d const q1 = _mm512_set1_pd(0x1.e3dadf5d1e3dbp-2);
+  __m512d const q2 = _mm512_set1_pd(0x1.d0691cc2efd96p-6);
+  __m512d const q3 = _mm512_set1_pd(0x1.d752fb8dab02cp-12);
+  __m512d const q4 = _mm512_set1_pd(0x1.e2905353717c6p-20);
+
+  __m512d const pv =
+      _mm512_fmadd_pd(_mm512_fmadd_pd(p4, x4, _mm512_fmadd_pd(p3, x2, p2)), x4,
+                      _mm512_fmadd_pd(p1, x2, p0));
+  __m512d const qv =
+      _mm512_fmadd_pd(_mm512_fmadd_pd(q4, x4, _mm512_fmadd_pd(q3, x2, q2)), x4,
+                      _mm512_fmadd_pd(q1, x2, one));
+  __m512d const n_sml = _mm512_mul_pd(x3, pv);
+
+  __m512d const base = _mm512_mask_blend_pd(is_sml, one, axc);
+  __m512d const num  = _mm512_mask_blend_pd(is_sml, two, n_sml);
+  __m512d const den  = _mm512_mask_blend_pd(is_sml, d_lrg, qv);
+  __m512d res        = _mm512_sub_pd(base, _mm512_div_pd(num, den));
+
+  res = _mm512_mask_blend_pd(is_sat, res, one);
+  res = _mm512_castsi512_pd(_mm512_or_si512(_mm512_castpd_si512(res), sign));
+  return Experimental::basic_simd<double,
+                                  Experimental::simd_abi::avx512_fixed_size<8>>(
+      res);
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
+    double, Experimental::simd_abi::avx512_fixed_size<8>>
+hypot(Experimental::basic_simd<
+          double, Experimental::simd_abi::avx512_fixed_size<8>> const& a,
+      Experimental::basic_simd<
+          double, Experimental::simd_abi::avx512_fixed_size<8>> const& b) {
+  __m512d const lhs = static_cast<__m512d>(a);
+  __m512d const rhs = static_cast<__m512d>(b);
+  __m512d const ax  = _mm512_abs_pd(lhs);
+  __m512d const ay  = _mm512_abs_pd(rhs);
+  // Reverse operand order in min so any NaN in either operand propagates into
+  // (mx, mn) and therefore into s (forcing the cold fallback). For non-NaN
+  // lanes, mx = max(|a|, |b|) and mn = min(|a|, |b|), making s = mx^2 + mn^2
+  // bit-exact commutative and keeping the dominant square unrounded in the FMA.
+  __m512d const mx = _mm512_max_pd(ax, ay);
+  __m512d const mn = _mm512_min_pd(ay, ax);
+  __m512d const s  = _mm512_fmadd_pd(mx, mx, _mm512_mul_pd(mn, mn));
+
+  // Fast path: when every lane has s = mx^2 + mn^2 in [2^-900, 2^900]
+  // (binary64 bits [0x07b0000000000000, 0x7830000000000000]), all operands are
+  // finite, overflow-free, and normal-scaled. Hardware _mm512_sqrt_pd yields
+  // <= 1 ULP, exact hypot(x, +-0) == |x|, and hypot(x, y) >= max(|x|, |y|).
+  __m512i const s_bits  = _mm512_castpd_si512(s);
+  __m512i const lo_bits = _mm512_set1_epi64(0x07b0000000000000LL);
+  __m512i const span    = _mm512_set1_epi64(0x7080000000000000LL);
+  __mmask8 const bad =
+      _mm512_cmpgt_epu64_mask(_mm512_sub_epi64(s_bits, lo_bits), span);
+  if (bad == 0) [[likely]] {
+    return Experimental::basic_simd<
+        double, Experimental::simd_abi::avx512_fixed_size<8>>(
+        _mm512_sqrt_pd(s));
+  } else [[unlikely]] {
+    // Cold fallback for zeros, subnormals, huge values, +-Inf, and NaN:
+    // exact power-of-2 scaling (2^+-600) preserves <= 1 ULP accuracy, exact
+    // hypot(x, +-0) == |x|, hypot(x, y) >= max(|x|, |y|), and IEEE-754
+    // hypot(+-Inf, NaN) == +Inf with canonical qNaN on unordered lanes.
+    __m512d const one = _mm512_set1_pd(1.0);
+    __m512d const inf = _mm512_set1_pd(std::numeric_limits<double>::infinity());
+    __m512d const qnan =
+        _mm512_set1_pd(std::numeric_limits<double>::quiet_NaN());
+
+    __mmask8 const is_big =
+        _mm512_cmp_pd_mask(mx, _mm512_set1_pd(0x1p+450), _CMP_GT_OQ);
+    __mmask8 const is_sml =
+        _mm512_cmp_pd_mask(mx, _mm512_set1_pd(0x1p-450), _CMP_LT_OQ);
+    __m512d scale_in =
+        _mm512_mask_blend_pd(is_big, one, _mm512_set1_pd(0x1p-600));
+    __m512d scale_out =
+        _mm512_mask_blend_pd(is_big, one, _mm512_set1_pd(0x1p+600));
+    scale_in = _mm512_mask_blend_pd(is_sml, scale_in, _mm512_set1_pd(0x1p+600));
+    scale_out =
+        _mm512_mask_blend_pd(is_sml, scale_out, _mm512_set1_pd(0x1p-600));
+
+    __m512d const mxs = _mm512_mul_pd(mx, scale_in);
+    __m512d const mns = _mm512_mul_pd(mn, scale_in);
+    __m512d res       = _mm512_mul_pd(
+        _mm512_sqrt_pd(_mm512_fmadd_pd(mxs, mxs, _mm512_mul_pd(mns, mns))),
+        scale_out);
+
+    __mmask8 const is_unord = _mm512_cmp_pd_mask(ax, ay, _CMP_UNORD_Q);
+    res                     = _mm512_mask_blend_pd(is_unord, res, qnan);
+
+    __mmask8 const is_inf = _mm512_cmp_pd_mask(ax, inf, _CMP_EQ_OQ) |
+                            _mm512_cmp_pd_mask(ay, inf, _CMP_EQ_OQ);
+    return Experimental::basic_simd<
+        double, Experimental::simd_abi::avx512_fixed_size<8>>(
+        _mm512_mask_blend_pd(is_inf, res, inf));
+  }
+}
 
 KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION Experimental::basic_simd<
     double, Experimental::simd_abi::avx512_fixed_size<8>>

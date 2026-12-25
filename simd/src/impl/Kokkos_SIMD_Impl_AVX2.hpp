@@ -797,9 +797,14 @@ struct simd_native_ops<double, simd_abi::avx2_fixed_size<4>, simd_device_tag> {
 
 #ifdef KOKKOS_HAVE_INTEL_SVML
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, cbrt, vector_type{})
-  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, exp, vector_type{})
-  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, log, vector_type{})
 #endif
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, exp, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, exp2, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, log, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, log2, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, tanh, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_BINARY_MATH_OP_DEVICE(vector_type, hypot,
+                                                vector_type{})
 
   KOKKOS_SIMD_IMPL_DEFINE_TERNARY_MATH_OP_DEVICE(vector_type, fma,
                                                  vector_type{})
@@ -874,9 +879,14 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<4>, simd_device_tag> {
 
 #ifdef KOKKOS_HAVE_INTEL_SVML
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, cbrt, vector_type{})
-  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, exp, vector_type{})
-  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, log, vector_type{})
 #endif
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, exp, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, exp2, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, log, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, log2, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_DEVICE(vector_type, tanh, vector_type{})
+  KOKKOS_SIMD_IMPL_DEFINE_BINARY_MATH_OP_DEVICE(vector_type, hypot,
+                                                vector_type{})
 
   KOKKOS_SIMD_IMPL_DEFINE_TERNARY_MATH_OP_DEVICE(vector_type, fma,
                                                  vector_type{})
@@ -1430,8 +1440,496 @@ struct simd_native_ops<double, simd_abi::avx2_fixed_size<4>, simd_host_tag> {
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, cbrt,
                                              _mm256_cbrt_pd(v))
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, exp, _mm256_exp_pd(v))
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, exp2,
+                                             _mm256_exp2_pd(v))
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, log, _mm256_log_pd(v))
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, log2,
+                                             _mm256_log2_pd(v))
+#else
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type exp(vector_type v) {
+    // Clamp domain to [-746, 710]: below -1075*ln(2) (~-745.133), exp(v) <
+    // 2^-1075 rounds to +0; above 1024*ln(2) (~709.783), exp(v) > DBL_MAX
+    // overflows to +Inf. v is passed first so NaN lanes stay finite before
+    // int32 conversion and are restored via the trailing unordered blend.
+    const vector_type lo = _mm256_set1_pd(-746.0);
+    const vector_type hi = _mm256_set1_pd(710.0);
+    const vector_type xc = _mm256_min_pd(_mm256_max_pd(v, lo), hi);
+
+    // Cody-Waite range reduction: xc = k * ln(2) + r, |r| <= ln(2)/2 (~0.3466).
+    // ln2_hi holds the top 32 significant bits of ln(2) (21 trailing zero
+    // bits), so k * ln2_hi is exact in binary64 for |k| <= 2^21; ln2_lo =
+    // ln(2) - ln2_hi leaves residual < 1.4e-27 across |k| <= 1076.
+    const vector_type inv_ln2 = _mm256_set1_pd(0x1.71547652b82fep+0);
+    const vector_type ln2_hi  = _mm256_set1_pd(0x1.62e42ffp-1);
+    const vector_type ln2_lo  = _mm256_set1_pd(-0x1.718432a1b0e26p-35);
+
+    const vector_type kf =
+        _mm256_round_pd(_mm256_mul_pd(xc, inv_ln2),
+                        (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m128i k32 = _mm256_cvtpd_epi32(kf);
+
+    const vector_type r =
+        _mm256_fnmadd_pd(kf, ln2_lo, _mm256_fnmadd_pd(kf, ln2_hi, xc));
+    const vector_type r2 = _mm256_mul_pd(r, r);
+    const vector_type r4 = _mm256_mul_pd(r2, r2);
+
+    // Degree-12 Remez minimax polynomial for (exp(r) - 1 - r) / r^2 on
+    // [-ln(2)/2, ln(2)/2] minimizing relative error vs exp(r).
+    // Max relative approximation error with binary64 coeffs: 7.16e-19 (0.0065
+    // ULP).
+    const vector_type c2  = _mm256_set1_pd(0x1p-1);
+    const vector_type c3  = _mm256_set1_pd(0x1.555555555555bp-3);
+    const vector_type c4  = _mm256_set1_pd(0x1.5555555555503p-5);
+    const vector_type c5  = _mm256_set1_pd(0x1.111111110ec65p-7);
+    const vector_type c6  = _mm256_set1_pd(0x1.6c16c16c30439p-10);
+    const vector_type c7  = _mm256_set1_pd(0x1.a01a01b37b43bp-13);
+    const vector_type c8  = _mm256_set1_pd(0x1.a01a01369f9a2p-16);
+    const vector_type c9  = _mm256_set1_pd(0x1.71ddf02859008p-19);
+    const vector_type c10 = _mm256_set1_pd(0x1.27e5b4337b3a6p-22);
+    const vector_type c11 = _mm256_set1_pd(0x1.af6bda7b8afd2p-26);
+    const vector_type c12 = _mm256_set1_pd(0x1.1e3d35f4ae3adp-29);
+
+    const vector_type p23   = _mm256_fmadd_pd(c3, r, c2);
+    const vector_type p45   = _mm256_fmadd_pd(c5, r, c4);
+    const vector_type p67   = _mm256_fmadd_pd(c7, r, c6);
+    const vector_type p89   = _mm256_fmadd_pd(c9, r, c8);
+    const vector_type p1011 = _mm256_fmadd_pd(c11, r, c10);
+    const vector_type q_lo  = _mm256_fmadd_pd(p45, r2, p23);
+    const vector_type q_mid = _mm256_fmadd_pd(p89, r2, p67);
+    const vector_type q_hi  = _mm256_fmadd_pd(c12, r2, p1011);
+    const vector_type q =
+        _mm256_fmadd_pd(_mm256_fmadd_pd(q_hi, r4, q_mid), r4, q_lo);
+
+    // Evaluate r + q*r^2 before adding 1.0 so negative r retains full precision
+    // prior to the final addition, preserving strict monotonicity.
+    const vector_type poly =
+        _mm256_add_pd(_mm256_fmadd_pd(q, r2, r), _mm256_set1_pd(1.0));
+
+    // Split 2^k = 2^k1 * 2^k2 with k1 = k >> 1, k2 = k - k1 in 32-bit before
+    // widening to 64-bit exponent bits. For k in [-1076, 1024], both biased
+    // exponents lie in [485, 1535] (strictly normal), so poly * s1 is exact and
+    // the final multiply by s2 performs exact IEEE-754 subnormal rounding and
+    // overflow.
+    const __m128i bias32 = _mm_set1_epi32(1023);
+    const __m128i k1_32  = _mm_srai_epi32(k32, 1);
+    const __m128i k2_32  = _mm_sub_epi32(k32, k1_32);
+    const vector_type s1 = _mm256_castsi256_pd(_mm256_slli_epi64(
+        _mm256_cvtepi32_epi64(_mm_add_epi32(k1_32, bias32)), 52));
+    const vector_type s2 = _mm256_castsi256_pd(_mm256_slli_epi64(
+        _mm256_cvtepi32_epi64(_mm_add_epi32(k2_32, bias32)), 52));
+
+    const vector_type res    = _mm256_mul_pd(_mm256_mul_pd(poly, s1), s2);
+    const vector_type is_nan = _mm256_cmp_pd(v, v, _CMP_UNORD_Q);
+    return _mm256_blendv_pd(res, _mm256_add_pd(v, v), is_nan);
+  }
+
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type exp2(vector_type v) {
+    // Clamp domain to [-1076, 1025]: below -1075, 2^v rounds to +0; at/above
+    // 1024, 2^v overflows to +Inf.
+    const vector_type lo = _mm256_set1_pd(-1076.0);
+    const vector_type hi = _mm256_set1_pd(1025.0);
+    const vector_type xc = _mm256_min_pd(_mm256_max_pd(v, lo), hi);
+
+    // Exact range reduction: xc = k + r with |r| <= 0.5; integer inputs yield
+    // r == 0 and bit-exact 2^k.
+    const vector_type kf =
+        _mm256_round_pd(xc, (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m128i k32    = _mm256_cvtpd_epi32(kf);
+    const vector_type r  = _mm256_sub_pd(xc, kf);
+    const vector_type r2 = _mm256_mul_pd(r, r);
+    const vector_type r4 = _mm256_mul_pd(r2, r2);
+
+    // Degree-12 Remez minimax polynomial for (2^r - 1 - ln(2)*r) / r^2 on
+    // [-0.5, 0.5] with double-double linear term (c1_hi + c1_lo) * r.
+    // Max relative approximation error with binary64 coeffs: 2.13e-18 (0.019
+    // ULP).
+    const vector_type c1_hi = _mm256_set1_pd(0x1.62e42fefa39efp-1);
+    const vector_type c1_lo = _mm256_set1_pd(0x1.abc9e3b39803fp-56);
+    const vector_type c2    = _mm256_set1_pd(0x1.ebfbdff82c58fp-3);
+    const vector_type c3    = _mm256_set1_pd(0x1.c6b08d704a0c8p-5);
+    const vector_type c4    = _mm256_set1_pd(0x1.3b2ab6fba4e2bp-7);
+    const vector_type c5    = _mm256_set1_pd(0x1.5d87fe78a384p-10);
+    const vector_type c6    = _mm256_set1_pd(0x1.430912f8831a5p-13);
+    const vector_type c7    = _mm256_set1_pd(0x1.ffcbfc70614c9p-17);
+    const vector_type c8    = _mm256_set1_pd(0x1.62c021e06f683p-20);
+    const vector_type c9    = _mm256_set1_pd(0x1.b524e58e435cbp-24);
+    const vector_type c10   = _mm256_set1_pd(0x1.e4d08006742bp-28);
+    const vector_type c11   = _mm256_set1_pd(0x1.e9f60ce18cc0bp-32);
+    const vector_type c12   = _mm256_set1_pd(0x1.c2a7c0a3459edp-36);
+
+    const vector_type p23   = _mm256_fmadd_pd(c3, r, c2);
+    const vector_type p45   = _mm256_fmadd_pd(c5, r, c4);
+    const vector_type p67   = _mm256_fmadd_pd(c7, r, c6);
+    const vector_type p89   = _mm256_fmadd_pd(c9, r, c8);
+    const vector_type p1011 = _mm256_fmadd_pd(c11, r, c10);
+    const vector_type q_lo  = _mm256_fmadd_pd(p45, r2, p23);
+    const vector_type q_mid = _mm256_fmadd_pd(p89, r2, p67);
+    const vector_type q_hi  = _mm256_fmadd_pd(c12, r2, p1011);
+    const vector_type q =
+        _mm256_fmadd_pd(_mm256_fmadd_pd(q_hi, r4, q_mid), r4, q_lo);
+
+    const vector_type rem = _mm256_fmadd_pd(r, c1_lo, _mm256_mul_pd(q, r2));
+    const vector_type poly =
+        _mm256_add_pd(_mm256_fmadd_pd(r, c1_hi, rem), _mm256_set1_pd(1.0));
+
+    const __m128i bias32 = _mm_set1_epi32(1023);
+    const __m128i k1_32  = _mm_srai_epi32(k32, 1);
+    const __m128i k2_32  = _mm_sub_epi32(k32, k1_32);
+    const vector_type s1 = _mm256_castsi256_pd(_mm256_slli_epi64(
+        _mm256_cvtepi32_epi64(_mm_add_epi32(k1_32, bias32)), 52));
+    const vector_type s2 = _mm256_castsi256_pd(_mm256_slli_epi64(
+        _mm256_cvtepi32_epi64(_mm_add_epi32(k2_32, bias32)), 52));
+
+    const vector_type res    = _mm256_mul_pd(_mm256_mul_pd(poly, s1), s2);
+    const vector_type is_nan = _mm256_cmp_pd(v, v, _CMP_UNORD_Q);
+    return _mm256_blendv_pd(res, _mm256_add_pd(v, v), is_nan);
+  }
+
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type log(vector_type v) {
+    const vector_type zero = _mm256_setzero_pd();
+    const vector_type one  = _mm256_set1_pd(1.0);
+    // Normalize positive subnormals v in (0, 2^-1022) by scaling by 2^54 into
+    // [2^-1020, 2^-968) and subtracting 54 from the extracted exponent.
+    const vector_type min_normal = _mm256_set1_pd(0x1p-1022);
+    const vector_type two54      = _mm256_set1_pd(0x1p+54);
+    const vector_type inf =
+        _mm256_set1_pd(std::numeric_limits<value_type>::infinity());
+    const vector_type ninf =
+        _mm256_set1_pd(-std::numeric_limits<value_type>::infinity());
+    const vector_type qnan =
+        _mm256_set1_pd(std::numeric_limits<value_type>::quiet_NaN());
+
+    const vector_type is_sub = _mm256_cmp_pd(v, min_normal, _CMP_LT_OQ);
+    const vector_type xn = _mm256_blendv_pd(v, _mm256_mul_pd(v, two54), is_sub);
+
+    // Split xn = m * 2^e with m in [sqrt(0.5), sqrt(2)) and e in [-1074, 1024]:
+    // 0x3fe6a09e667f3bcd is the binary64 encoding of sqrt(0.5). Adding
+    // (1024 << 52) makes the top 12 bits non-negative so unsigned shift +
+    // 2^52 bias converts e to double cleanly in pure AVX2.
+    const __m256i sqrt_half_bits = _mm256_set1_epi64x(0x3fe6a09e667f3bcdLL);
+    const __m256i mant_mask      = _mm256_set1_epi64x(0x000fffffffffffffLL);
+    const __m256i ix             = _mm256_castpd_si256(xn);
+    const __m256i diff           = _mm256_sub_epi64(ix, sqrt_half_bits);
+
+    const __m256i e_u64 = _mm256_srli_epi64(
+        _mm256_add_epi64(diff, _mm256_set1_epi64x(1024LL << 52)), 52);
+    const vector_type magic_norm = _mm256_set1_pd(0x1p+52 + 1024.0);
+    const vector_type magic_sub  = _mm256_set1_pd(0x1p+52 + 1078.0);
+    const vector_type magic_bias =
+        _mm256_blendv_pd(magic_norm, magic_sub, is_sub);
+    const vector_type ef =
+        _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(
+                          e_u64, _mm256_set1_epi64x(0x4330000000000000LL))),
+                      magic_bias);
+
+    const vector_type m = _mm256_castsi256_pd(
+        _mm256_add_epi64(_mm256_and_si256(diff, mant_mask), sqrt_half_bits));
+    // f = m - 1 in [sqrt(0.5) - 1, sqrt(2) - 1] is exact by Sterbenz's lemma;
+    // s = f / (m + 1) satisfies s^2 <= (3 - 2*sqrt(2))^2 (~0.02944).
+    const vector_type f  = _mm256_sub_pd(m, one);
+    const vector_type s  = _mm256_div_pd(f, _mm256_add_pd(m, one));
+    const vector_type s2 = _mm256_mul_pd(s, s);
+    const vector_type s4 = _mm256_mul_pd(s2, s2);
+    const vector_type s8 = _mm256_mul_pd(s4, s4);
+
+    // Degree-7 Remez minimax polynomial in s^2 (odd degree 17 in s) for
+    // (ln((1 + s) / (1 - s)) - 2*s) / s^3 on s^2 in [0, (3 - 2*sqrt(2))^2].
+    // Max relative approximation error with binary64 coeffs: 2.95e-19 (0.0027
+    // ULP).
+    const vector_type c3  = _mm256_set1_pd(0x1.5555555555555p-1);
+    const vector_type c5  = _mm256_set1_pd(0x1.9999999999dfbp-2);
+    const vector_type c7  = _mm256_set1_pd(0x1.249249242b91p-2);
+    const vector_type c9  = _mm256_set1_pd(0x1.c71c7258a5784p-3);
+    const vector_type c11 = _mm256_set1_pd(0x1.745cde4faeef8p-3);
+    const vector_type c13 = _mm256_set1_pd(0x1.3b20a75482c31p-3);
+    const vector_type c15 = _mm256_set1_pd(0x1.0f5d241b590ep-3);
+    const vector_type c17 = _mm256_set1_pd(0x1.0f5ff7ce07575p-3);
+
+    const vector_type p01 = _mm256_fmadd_pd(c5, s2, c3);
+    const vector_type p23 = _mm256_fmadd_pd(c9, s2, c7);
+    const vector_type p45 = _mm256_fmadd_pd(c13, s2, c11);
+    const vector_type p67 = _mm256_fmadd_pd(c17, s2, c15);
+    const vector_type lo  = _mm256_fmadd_pd(p23, s4, p01);
+    const vector_type hi  = _mm256_fmadd_pd(p67, s4, p45);
+    const vector_type p   = _mm256_fmadd_pd(hi, s8, lo);
+
+    // FastTwoSum(ef * ln2_hi, f) is exact for all integer ef and f in
+    // [-0.293, 0.415], keeping total error <= 1 ULP and strictly monotonic.
+    const vector_type ln2_hi = _mm256_set1_pd(0x1.62e42ffp-1);
+    const vector_type ln2_lo = _mm256_set1_pd(-0x1.718432a1b0e26p-35);
+    const vector_type eh     = _mm256_mul_pd(ef, ln2_hi);
+    const vector_type t_hi   = _mm256_add_pd(eh, f);
+    const vector_type t_lo   = _mm256_sub_pd(f, _mm256_sub_pd(t_hi, eh));
+    const vector_type corr   = _mm256_fmadd_pd(s, _mm256_fmsub_pd(s2, p, f),
+                                               _mm256_mul_pd(ef, ln2_lo));
+    vector_type res          = _mm256_add_pd(t_hi, _mm256_add_pd(t_lo, corr));
+
+    // IEEE-754 special values: log(+-0) = -Inf, log(+Inf) = +Inf,
+    // log(v < 0 or NaN) = qNaN (_CMP_NGE_UQ matches strictly negative and NaN).
+    const vector_type is_zero = _mm256_cmp_pd(v, zero, _CMP_EQ_OQ);
+    const vector_type is_bad  = _mm256_cmp_pd(v, zero, _CMP_NGE_UQ);
+    const vector_type is_inf  = _mm256_cmp_pd(v, inf, _CMP_EQ_OQ);
+    res                       = _mm256_blendv_pd(res, ninf, is_zero);
+    res                       = _mm256_blendv_pd(res, inf, is_inf);
+    res                       = _mm256_blendv_pd(res, qnan, is_bad);
+    return res;
+  }
+
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type log2(vector_type v) {
+    const vector_type zero       = _mm256_setzero_pd();
+    const vector_type one        = _mm256_set1_pd(1.0);
+    const vector_type min_normal = _mm256_set1_pd(0x1p-1022);
+    const vector_type two54      = _mm256_set1_pd(0x1p+54);
+    const vector_type inf =
+        _mm256_set1_pd(std::numeric_limits<value_type>::infinity());
+    const vector_type ninf =
+        _mm256_set1_pd(-std::numeric_limits<value_type>::infinity());
+    const vector_type qnan =
+        _mm256_set1_pd(std::numeric_limits<value_type>::quiet_NaN());
+
+    const vector_type is_sub = _mm256_cmp_pd(v, min_normal, _CMP_LT_OQ);
+    const vector_type xn = _mm256_blendv_pd(v, _mm256_mul_pd(v, two54), is_sub);
+
+    const __m256i sqrt_half_bits = _mm256_set1_epi64x(0x3fe6a09e667f3bcdLL);
+    const __m256i mant_mask      = _mm256_set1_epi64x(0x000fffffffffffffLL);
+    const __m256i ix             = _mm256_castpd_si256(xn);
+    const __m256i diff           = _mm256_sub_epi64(ix, sqrt_half_bits);
+
+    const __m256i e_u64 = _mm256_srli_epi64(
+        _mm256_add_epi64(diff, _mm256_set1_epi64x(1024LL << 52)), 52);
+    const vector_type magic_norm = _mm256_set1_pd(0x1p+52 + 1024.0);
+    const vector_type magic_sub  = _mm256_set1_pd(0x1p+52 + 1078.0);
+    const vector_type magic_bias =
+        _mm256_blendv_pd(magic_norm, magic_sub, is_sub);
+    const vector_type ef =
+        _mm256_sub_pd(_mm256_castsi256_pd(_mm256_or_si256(
+                          e_u64, _mm256_set1_epi64x(0x4330000000000000LL))),
+                      magic_bias);
+
+    const vector_type m = _mm256_castsi256_pd(
+        _mm256_add_epi64(_mm256_and_si256(diff, mant_mask), sqrt_half_bits));
+    const vector_type f  = _mm256_sub_pd(m, one);
+    const vector_type s  = _mm256_div_pd(f, _mm256_add_pd(m, one));
+    const vector_type s2 = _mm256_mul_pd(s, s);
+    const vector_type s4 = _mm256_mul_pd(s2, s2);
+    const vector_type s8 = _mm256_mul_pd(s4, s4);
+
+    const vector_type c3  = _mm256_set1_pd(0x1.5555555555555p-1);
+    const vector_type c5  = _mm256_set1_pd(0x1.9999999999dfbp-2);
+    const vector_type c7  = _mm256_set1_pd(0x1.249249242b91p-2);
+    const vector_type c9  = _mm256_set1_pd(0x1.c71c7258a5784p-3);
+    const vector_type c11 = _mm256_set1_pd(0x1.745cde4faeef8p-3);
+    const vector_type c13 = _mm256_set1_pd(0x1.3b20a75482c31p-3);
+    const vector_type c15 = _mm256_set1_pd(0x1.0f5d241b590ep-3);
+    const vector_type c17 = _mm256_set1_pd(0x1.0f5ff7ce07575p-3);
+
+    const vector_type p01 = _mm256_fmadd_pd(c5, s2, c3);
+    const vector_type p23 = _mm256_fmadd_pd(c9, s2, c7);
+    const vector_type p45 = _mm256_fmadd_pd(c13, s2, c11);
+    const vector_type p67 = _mm256_fmadd_pd(c17, s2, c15);
+    const vector_type lo  = _mm256_fmadd_pd(p23, s4, p01);
+    const vector_type hi  = _mm256_fmadd_pd(p67, s4, p45);
+    const vector_type p   = _mm256_fmadd_pd(hi, s8, lo);
+
+    // Double-double scaling of ln(m) by 1/ln(2), then exact FastTwoSum with ef
+    // (bit-exact for powers of 2).
+    const vector_type inv_ln2_hi = _mm256_set1_pd(0x1.71547652b82fep+0);
+    const vector_type inv_ln2_lo = _mm256_set1_pd(0x1.777d0ffda0d24p-56);
+    const vector_type c          = _mm256_mul_pd(s, _mm256_fmsub_pd(s2, p, f));
+    const vector_type f_hi       = _mm256_mul_pd(inv_ln2_hi, f);
+    const vector_type f_lo       = _mm256_add_pd(
+        _mm256_fmsub_pd(inv_ln2_hi, f, f_hi),
+        _mm256_fmadd_pd(inv_ln2_lo, f, _mm256_mul_pd(inv_ln2_hi, c)));
+
+    const vector_type t_hi = _mm256_add_pd(ef, f_hi);
+    const vector_type t_lo = _mm256_sub_pd(f_hi, _mm256_sub_pd(t_hi, ef));
+    vector_type res        = _mm256_add_pd(t_hi, _mm256_add_pd(t_lo, f_lo));
+
+    const vector_type is_zero = _mm256_cmp_pd(v, zero, _CMP_EQ_OQ);
+    const vector_type is_bad  = _mm256_cmp_pd(v, zero, _CMP_NGE_UQ);
+    const vector_type is_inf  = _mm256_cmp_pd(v, inf, _CMP_EQ_OQ);
+    res                       = _mm256_blendv_pd(res, ninf, is_zero);
+    res                       = _mm256_blendv_pd(res, inf, is_inf);
+    res                       = _mm256_blendv_pd(res, qnan, is_bad);
+    return res;
+  }
 #endif
+
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type tanh(vector_type v) {
+    // Odd symmetry: tanh(v) = copysign(tanh(|v|), v), preserving exact sign of
+    // +-0.
+    const vector_type sign_mask = _mm256_set1_pd(-0.0);
+    // At/above 0x1.30fc1931f09cap+4 (~19.061547465398498), 1 - tanh(|v|) <=
+    // 0.5*ulp(1.0), so binary64 tanh(|v|) saturates exactly to 1.0 (incl.
+    // +-Inf).
+    const vector_type sat_thresh = _mm256_set1_pd(0x1.30fc1931f09cap+4);
+    const vector_type small_cut  = _mm256_set1_pd(1.0);
+    const vector_type one        = _mm256_set1_pd(1.0);
+    const vector_type two        = _mm256_set1_pd(2.0);
+
+    const vector_type sign   = _mm256_and_pd(v, sign_mask);
+    const vector_type ax     = _mm256_andnot_pd(sign_mask, v);
+    const vector_type is_sat = _mm256_cmp_pd(ax, sat_thresh, _CMP_GE_OQ);
+    const vector_type is_sml = _mm256_cmp_pd(ax, small_cut, _CMP_LT_OQ);
+    // Clamp |v| to 20.0 with ax first so NaN lanes stay finite for int32
+    // conversion; z = 2*axc in [0, 40] keeps k in [0, 58] (k + 1023 strictly
+    // normal so a single exponent shift suffices).
+    const vector_type axc = _mm256_min_pd(ax, _mm256_set1_pd(20.0));
+
+    // Large branch (1.0 <= |v| < sat_thresh): u = exp(2*|v|), tanh(|v|) =
+    // 1 - 2 / (u + 1), sharing a single hardware division with the small
+    // branch.
+    const vector_type z           = _mm256_add_pd(axc, axc);
+    const vector_type two_inv_ln2 = _mm256_set1_pd(0x1.71547652b82fep+1);
+    const vector_type ln2_hi      = _mm256_set1_pd(0x1.62e42ffp-1);
+    const vector_type ln2_lo      = _mm256_set1_pd(-0x1.718432a1b0e26p-35);
+
+    const vector_type kf =
+        _mm256_round_pd(_mm256_mul_pd(axc, two_inv_ln2),
+                        (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m128i k32 = _mm256_cvtpd_epi32(kf);
+    const vector_type r =
+        _mm256_fnmadd_pd(kf, ln2_lo, _mm256_fnmadd_pd(kf, ln2_hi, z));
+    const vector_type r2 = _mm256_mul_pd(r, r);
+    const vector_type r4 = _mm256_mul_pd(r2, r2);
+
+    const vector_type e2  = _mm256_set1_pd(0x1p-1);
+    const vector_type e3  = _mm256_set1_pd(0x1.555555555555bp-3);
+    const vector_type e4  = _mm256_set1_pd(0x1.5555555555503p-5);
+    const vector_type e5  = _mm256_set1_pd(0x1.111111110ec65p-7);
+    const vector_type e6  = _mm256_set1_pd(0x1.6c16c16c30439p-10);
+    const vector_type e7  = _mm256_set1_pd(0x1.a01a01b37b43bp-13);
+    const vector_type e8  = _mm256_set1_pd(0x1.a01a01369f9a2p-16);
+    const vector_type e9  = _mm256_set1_pd(0x1.71ddf02859008p-19);
+    const vector_type e10 = _mm256_set1_pd(0x1.27e5b4337b3a6p-22);
+    const vector_type e11 = _mm256_set1_pd(0x1.af6bda7b8afd2p-26);
+    const vector_type e12 = _mm256_set1_pd(0x1.1e3d35f4ae3adp-29);
+
+    const vector_type ep23   = _mm256_fmadd_pd(e3, r, e2);
+    const vector_type ep45   = _mm256_fmadd_pd(e5, r, e4);
+    const vector_type ep67   = _mm256_fmadd_pd(e7, r, e6);
+    const vector_type ep89   = _mm256_fmadd_pd(e9, r, e8);
+    const vector_type ep1011 = _mm256_fmadd_pd(e11, r, e10);
+    const vector_type eq_lo  = _mm256_fmadd_pd(ep45, r2, ep23);
+    const vector_type eq_mid = _mm256_fmadd_pd(ep89, r2, ep67);
+    const vector_type eq_hi  = _mm256_fmadd_pd(e12, r2, ep1011);
+    const vector_type eq =
+        _mm256_fmadd_pd(_mm256_fmadd_pd(eq_hi, r4, eq_mid), r4, eq_lo);
+    const vector_type epoly = _mm256_add_pd(_mm256_fmadd_pd(eq, r2, r), one);
+
+    const vector_type scale = _mm256_castsi256_pd(_mm256_slli_epi64(
+        _mm256_cvtepi32_epi64(_mm_add_epi32(k32, _mm_set1_epi32(1023))), 52));
+    const vector_type u     = _mm256_mul_pd(epoly, scale);
+    const vector_type d_lrg = _mm256_add_pd(u, one);
+
+    // Small branch (|v| < 1.0): Pade [4/4] rational approximation for
+    // (x - tanh(x)) / x^3 on [0, 1.0]: tanh(x) = x - (x^3 * P(x^2)) / Q(x^2).
+    // Max relative approximation error with binary64 coeffs: 1.67e-17 (0.15
+    // ULP).
+    const vector_type x2 = _mm256_mul_pd(axc, axc);
+    const vector_type x4 = _mm256_mul_pd(x2, x2);
+    const vector_type x3 = _mm256_mul_pd(axc, x2);
+
+    const vector_type p0 = _mm256_set1_pd(0x1.5555555555555p-2);
+    const vector_type p1 = _mm256_set1_pd(0x1.8c06c96818c07p-6);
+    const vector_type p2 = _mm256_set1_pd(0x1.b2e8eed5f1046p-12);
+    const vector_type p3 = _mm256_set1_pd(0x1.d508b0b0ce014p-20);
+    const vector_type p4 = _mm256_set1_pd(0x1.2a8c8d9673c52p-35);
+
+    const vector_type q1 = _mm256_set1_pd(0x1.e3dadf5d1e3dbp-2);
+    const vector_type q2 = _mm256_set1_pd(0x1.d0691cc2efd96p-6);
+    const vector_type q3 = _mm256_set1_pd(0x1.d752fb8dab02cp-12);
+    const vector_type q4 = _mm256_set1_pd(0x1.e2905353717c6p-20);
+
+    const vector_type pv =
+        _mm256_fmadd_pd(_mm256_fmadd_pd(p4, x4, _mm256_fmadd_pd(p3, x2, p2)),
+                        x4, _mm256_fmadd_pd(p1, x2, p0));
+    const vector_type qv =
+        _mm256_fmadd_pd(_mm256_fmadd_pd(q4, x4, _mm256_fmadd_pd(q3, x2, q2)),
+                        x4, _mm256_fmadd_pd(q1, x2, one));
+    const vector_type n_sml = _mm256_mul_pd(x3, pv);
+
+    const vector_type base = _mm256_blendv_pd(one, axc, is_sml);
+    const vector_type num  = _mm256_blendv_pd(two, n_sml, is_sml);
+    const vector_type den  = _mm256_blendv_pd(d_lrg, qv, is_sml);
+    vector_type res        = _mm256_sub_pd(base, _mm256_div_pd(num, den));
+
+    res                      = _mm256_blendv_pd(res, one, is_sat);
+    res                      = _mm256_or_pd(res, sign);
+    const vector_type is_nan = _mm256_cmp_pd(v, v, _CMP_UNORD_Q);
+    return _mm256_blendv_pd(res, _mm256_add_pd(v, v), is_nan);
+  }
+
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type hypot(vector_type lhs, vector_type rhs) {
+    const vector_type sign_mask = _mm256_set1_pd(-0.0);
+    const vector_type ax        = _mm256_andnot_pd(sign_mask, lhs);
+    const vector_type ay        = _mm256_andnot_pd(sign_mask, rhs);
+    // Reverse operand order in min so any NaN in either operand propagates into
+    // (mx, mn) and therefore into s (forcing the cold fallback). For non-NaN
+    // lanes, mx = max(|a|, |b|) and mn = min(|a|, |b|), making s = mx^2 + mn^2
+    // bit-exact commutative and keeping the dominant square unrounded in the
+    // FMA.
+    const vector_type mx = _mm256_max_pd(ax, ay);
+    const vector_type mn = _mm256_min_pd(ay, ax);
+    const vector_type s  = _mm256_fmadd_pd(mx, mx, _mm256_mul_pd(mn, mn));
+
+    // Fast path: when every lane has s = mx^2 + mn^2 in [2^-900, 2^900]
+    // (binary64 bits [0x07b0000000000000, 0x7830000000000000]), all operands
+    // are finite, overflow-free, and normal-scaled. Flip sign bit for unsigned
+    // range test via signed _mm256_cmpgt_epi64.
+    const __m256i s_bits  = _mm256_castpd_si256(s);
+    const __m256i lo_bits = _mm256_set1_epi64x(0x07b0000000000000LL);
+    const __m256i sign_bit =
+        _mm256_set1_epi64x(static_cast<long long>(0x8000000000000000ull));
+    const __m256i limit =
+        _mm256_set1_epi64x(static_cast<long long>(0xf080000000000000ull));
+    const __m256i bad = _mm256_cmpgt_epi64(
+        _mm256_xor_si256(_mm256_sub_epi64(s_bits, lo_bits), sign_bit), limit);
+    if (_mm256_testz_si256(bad, bad)) [[likely]] {
+      return _mm256_sqrt_pd(s);
+    } else [[unlikely]] {
+      // Cold fallback for zeros, subnormals, huge values, +-Inf, and NaN:
+      // exact power-of-2 scaling (2^+-600) preserves <= 1 ULP accuracy, exact
+      // hypot(x, +-0) == |x|, hypot(x, y) >= max(|x|, |y|), and IEEE-754
+      // hypot(+-Inf, NaN) == +Inf with canonical qNaN on unordered lanes.
+      const vector_type one = _mm256_set1_pd(1.0);
+      const vector_type inf =
+          _mm256_set1_pd(std::numeric_limits<value_type>::infinity());
+      const vector_type qnan =
+          _mm256_set1_pd(std::numeric_limits<value_type>::quiet_NaN());
+
+      const vector_type is_big =
+          _mm256_cmp_pd(mx, _mm256_set1_pd(0x1p+450), _CMP_GT_OQ);
+      const vector_type is_sml =
+          _mm256_cmp_pd(mx, _mm256_set1_pd(0x1p-450), _CMP_LT_OQ);
+      vector_type scale_in =
+          _mm256_blendv_pd(one, _mm256_set1_pd(0x1p-600), is_big);
+      vector_type scale_out =
+          _mm256_blendv_pd(one, _mm256_set1_pd(0x1p+600), is_big);
+      scale_in  = _mm256_blendv_pd(scale_in, _mm256_set1_pd(0x1p+600), is_sml);
+      scale_out = _mm256_blendv_pd(scale_out, _mm256_set1_pd(0x1p-600), is_sml);
+
+      const vector_type mxs = _mm256_mul_pd(mx, scale_in);
+      const vector_type mns = _mm256_mul_pd(mn, scale_in);
+      vector_type res       = _mm256_mul_pd(
+          _mm256_sqrt_pd(_mm256_fmadd_pd(mxs, mxs, _mm256_mul_pd(mns, mns))),
+          scale_out);
+
+      const vector_type is_unord = _mm256_cmp_pd(ax, ay, _CMP_UNORD_Q);
+      res                        = _mm256_blendv_pd(res, qnan, is_unord);
+
+      const vector_type is_inf =
+          _mm256_or_pd(_mm256_cmp_pd(ax, inf, _CMP_EQ_OQ),
+                       _mm256_cmp_pd(ay, inf, _CMP_EQ_OQ));
+      return _mm256_blendv_pd(res, inf, is_inf);
+    }
+  }
 
   KOKKOS_SIMD_IMPL_DEFINE_TERNARY_MATH_OP_HOST(vector_type, fma,
                                                _mm256_fmadd_pd(a, b, c))
