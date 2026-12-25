@@ -683,14 +683,23 @@ inline void host_check_float_transcendental_edge_cases() {
 
     // 3. log(float): <= 1 ULP across positive normal & subnormal + exact edges
     {
-      std::vector<float> log_in = {
-          0.0f,           -0.0f,          -fden,     -1.0e-38f,
-          -1.0f,          -fmax,          ninf,      pinf,
-          qnan,           -qnan,          snan,      fden,
-          2.0f * fden,    1.0e-42f,       0x1p-130f, 0x1.fffffcp-127f,
-          fmin,           0x1p-125f,      0.5f,      0.70710671f,
-          0x1.6a09e6p-1f, 0.99999994f,    1.0f,      1.00000012f,
-          1.41421342f,    0x1.6a09e6p+0f, 2.0f,      fmax};
+      std::vector<float> log_in = {0.0f,           -0.0f,
+                                   -fden,          -1.0e-38f,
+                                   -1.0f,          -fmax,
+                                   ninf,           pinf,
+                                   qnan,           -qnan,
+                                   snan,           fden,
+                                   2.0f * fden,    1.0e-42f,
+                                   0x1p-130f,      0x1.fffffcp-127f,
+                                   fmin,           0x1p-125f,
+                                   0.5f,           0.70710671f,
+                                   0x1.6a09e6p-1f, 0x1.7ffffep-1f,
+                                   0.75f,          0x1.800002p-1f,
+                                   0x1.fffffep-1f, 1.0f,
+                                   0x1.000002p+0f, 1.41421342f,
+                                   0x1.6a09e6p+0f, 0x1.7ffffep+0f,
+                                   1.5f,           0x1.800002p+0f,
+                                   2.0f,           fmax};
       for (int i = 0; i <= 2048; ++i) {
         double const t = static_cast<double>(i) / 2048.0;
         log_in.push_back(static_cast<float>(0.707 + 0.708 * t));
@@ -790,11 +799,45 @@ inline void host_check_float_transcendental_edge_cases() {
                                qnan,
                                1.0f};
       ASSERT_EQ(hx.size(), hy.size());
+      // Fast-path threshold boundaries (around 2^-50 and 2^50) and asymmetric
+      // scale pairs.
+      float const boundary_x[] = {0x1p-51f,  0x1p-50f,  0x1p-49f,  0x1p+49f,
+                                  0x1p+50f,  0x1p+51f,  0x1p-50f,  0x1p-50f,
+                                  0x1p-140f, 0x1p+120f, -0x1p+49f, -0x1p-50f};
+      float const boundary_y[] = {0x1p-51f,  0x1p-50f,  0x1p-49f, 0x1p+49f,
+                                  0x1p+50f,  0x1p+51f,  0x1p-63f, 0x1p-64f,
+                                  0x1p+120f, 0x1p-140f, 0x1p+49f, -0x1p-50f};
+      for (std::size_t k = 0; k < sizeof(boundary_x) / sizeof(float); ++k) {
+        hx.push_back(boundary_x[k]);
+        hy.push_back(boundary_y[k]);
+      }
+      // Pad to full vector alignment before adding pure-fast-path and mixed
+      // fast+cold vectors so all-normal and single-cold-lane triggers are
+      // always exercised regardless of SIMD width.
+      while (hx.size() % static_cast<std::size_t>(width) != 0) {
+        hx.push_back(3.0f);
+        hy.push_back(4.0f);
+      }
       for (int i = 0; i < 2048; ++i) {
         double const t = static_cast<double>(i) / 2047.0;
         hx.push_back(static_cast<float>(-1000.0 + 2000.0 * t));
         hy.push_back(static_cast<float>(
             1000.0 - 2000.0 * static_cast<double>((i * 7919) % 2048) / 2048.0));
+      }
+      // Mixed fast+cold vectors: width-1 normal lanes + 1 special lane.
+      float const special_x[] = {0.0f, fden, fmax, pinf, qnan, pinf, qnan};
+      float const special_y[] = {0.0f, fden, fmax, 1.0f, 1.0f, qnan, ninf};
+      for (std::size_t s = 0; s < sizeof(special_x) / sizeof(float); ++s) {
+        for (std::size_t lane = 0; lane < static_cast<std::size_t>(width);
+             ++lane) {
+          if (lane == s % static_cast<std::size_t>(width)) {
+            hx.push_back(special_x[s]);
+            hy.push_back(special_y[s]);
+          } else {
+            hx.push_back(3.0f + static_cast<float>(lane));
+            hy.push_back(4.0f + static_cast<float>(lane));
+          }
+        }
       }
       for (std::size_t i = 0; i < hx.size(); i += width) {
         float bx[width];
