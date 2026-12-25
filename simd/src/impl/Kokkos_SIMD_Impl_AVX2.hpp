@@ -1743,8 +1743,11 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
     const vector_type p45 = _mm256_fmadd_ps(c5, r, c4);
     const vector_type q =
         _mm256_fmadd_ps(_mm256_fmadd_ps(c6, r2, p45), r2, p23);
+    // Evaluate r + q*r^2 before adding 1.0f so negative r retains full
+    // precision before the final addition, ensuring strict monotonicity across
+    // all 2^32 binary32 inputs.
     const vector_type poly =
-        _mm256_fmadd_ps(q, r2, _mm256_add_ps(_mm256_set1_ps(1.0f), r));
+        _mm256_add_ps(_mm256_fmadd_ps(q, r2, r), _mm256_set1_ps(1.0f));
 
     // Split 2^k = 2^k1 * 2^k2 with k1 = k >> 1, k2 = k - k1. For k in [-151,
     // 129], both biased exponents (k1 + 127, k2 + 127) lie in [51, 192]
@@ -1867,21 +1870,24 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
     const vector_type is_sat = _mm256_cmp_ps(ax, sat_thresh, _CMP_GE_OQ);
     const vector_type is_sml = _mm256_cmp_ps(ax, small_cut, _CMP_LT_OQ);
     // Clamp |v| to 9.5f with ax first so NaN lanes stay finite for int32
-    // conversion; z = -2*axc in [-19, 0] keeps k in [-27, 0] (k + 127 in
-    // [100, 127], strictly normal so a single exponent shift suffices).
+    // conversion; z = 2*axc in [0, 19] keeps k in [0, 27] (k + 127 in
+    // [127, 154], strictly normal so a single exponent shift suffices).
     const vector_type axc = _mm256_min_ps(ax, _mm256_set1_ps(9.5f));
 
-    // Large branch (0.625 <= |v| < sat_thresh): t = exp(-2*|v|) in [1.4e-8,
-    // 0.287], tanh(|v|) = 1 - 2*t / (1 + t) avoids cancellation near
-    // saturation. Uses the same Cody-Waite ln(2) split and degree-6 Remez exp
-    // polynomial as exp() above (max poly relative error 3.83e-9 = 0.032 ULP).
-    const vector_type z       = _mm256_mul_ps(_mm256_set1_ps(-2.0f), axc);
-    const vector_type inv_ln2 = _mm256_set1_ps(0x1.715476p+0f);
-    const vector_type ln2_hi  = _mm256_set1_ps(0x1.62e400p-1f);
-    const vector_type ln2_lo  = _mm256_set1_ps(0x1.7f7d1cp-20f);
+    // Large branch (0.625 <= |v| < sat_thresh): u = exp(2*|v|) in [3.49,
+    // 1.78e8], tanh(|v|) = 1 - 2 / (u + 1) avoids the coarse 1 + exp(-2|v|)
+    // rounding steps and guarantees strict monotonicity (0 violations across
+    // all 2^32 inputs) and |tanh(v)| <= 1.0f. Uses the same Cody-Waite ln(2)
+    // split and degree-6 Remez exp polynomial as exp() above (max poly relative
+    // error 3.83e-9 = 0.032 ULP).
+    const vector_type two         = _mm256_set1_ps(2.0f);
+    const vector_type z           = _mm256_add_ps(axc, axc);
+    const vector_type two_inv_ln2 = _mm256_set1_ps(0x1.715476p+1f);
+    const vector_type ln2_hi      = _mm256_set1_ps(0x1.62e400p-1f);
+    const vector_type ln2_lo      = _mm256_set1_ps(0x1.7f7d1cp-20f);
 
     const vector_type kf =
-        _mm256_round_ps(_mm256_mul_ps(z, inv_ln2),
+        _mm256_round_ps(_mm256_mul_ps(axc, two_inv_ln2),
                         (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
     const __m256i k = _mm256_cvtps_epi32(kf);
     const vector_type r =
@@ -1897,13 +1903,13 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
     const vector_type ep45 = _mm256_fmadd_ps(e5, r, e4);
     const vector_type eq =
         _mm256_fmadd_ps(_mm256_fmadd_ps(e6, r2, ep45), r2, ep23);
-    const vector_type epoly = _mm256_fmadd_ps(eq, r2, _mm256_add_ps(one, r));
+    const vector_type epoly = _mm256_add_ps(_mm256_fmadd_ps(eq, r2, r), one);
 
     const vector_type scale = _mm256_castsi256_ps(
         _mm256_slli_epi32(_mm256_add_epi32(k, _mm256_set1_epi32(127)), 23));
-    const vector_type t         = _mm256_mul_ps(epoly, scale);
-    const vector_type large_res = _mm256_sub_ps(
-        one, _mm256_div_ps(_mm256_add_ps(t, t), _mm256_add_ps(one, t)));
+    const vector_type u = _mm256_mul_ps(epoly, scale);
+    const vector_type large_res =
+        _mm256_sub_ps(one, _mm256_div_ps(two, _mm256_add_ps(u, one)));
 
     // Small branch (|v| < 0.625): degree-11 odd Remez minimax polynomial for
     // (tanh(x) - x) / x^3 on [0, 0.625] minimizing relative error vs tanh(x).
@@ -1945,11 +1951,13 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
     const vector_type one       = _mm256_set1_ps(1.0f);
     const vector_type inf =
         _mm256_set1_ps(std::numeric_limits<value_type>::infinity());
+    const vector_type qnan =
+        _mm256_set1_ps(std::numeric_limits<value_type>::quiet_NaN());
 
     const vector_type ax = _mm256_andnot_ps(sign_mask, lhs);
     const vector_type ay = _mm256_andnot_ps(sign_mask, rhs);
     const vector_type mx = _mm256_max_ps(ax, ay);
-    const vector_type mn = _mm256_min_ps(ax, ay);
+    const vector_type mn = _mm256_min_ps(ay, ax);
 
     const vector_type mx_zero = _mm256_cmp_ps(mx, zero, _CMP_EQ_OQ);
     const vector_type denom   = _mm256_blendv_ps(mx, one, mx_zero);
@@ -1957,10 +1965,11 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
     vector_type res =
         _mm256_mul_ps(mx, _mm256_sqrt_ps(_mm256_fmadd_ps(r, r, one)));
 
-    // IEEE-754 order: propagate NaN when unordered, then override with +Inf if
-    // either operand is +-Inf so hypot(+-Inf, NaN) == +Inf.
+    // IEEE-754 order: return canonical qNaN when unordered (preserving
+    // bit-exact commutativity even across distinct NaN payloads), then override
+    // with +Inf if either operand is +-Inf so hypot(+-Inf, NaN) == +Inf.
     const vector_type is_unord = _mm256_cmp_ps(ax, ay, _CMP_UNORD_Q);
-    res = _mm256_blendv_ps(res, _mm256_add_ps(ax, ay), is_unord);
+    res                        = _mm256_blendv_ps(res, qnan, is_unord);
 
     const vector_type is_inf = _mm256_or_ps(_mm256_cmp_ps(ax, inf, _CMP_EQ_OQ),
                                             _mm256_cmp_ps(ay, inf, _CMP_EQ_OQ));

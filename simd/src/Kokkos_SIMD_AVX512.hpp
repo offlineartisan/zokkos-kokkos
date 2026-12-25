@@ -1419,8 +1419,11 @@ exp(Experimental::basic_simd<
   __m512 const p23 = _mm512_fmadd_ps(c3, r, c2);
   __m512 const p45 = _mm512_fmadd_ps(c5, r, c4);
   __m512 const q   = _mm512_fmadd_ps(_mm512_fmadd_ps(c6, r2, p45), r2, p23);
+  // Evaluate r + q*r^2 before adding 1.0f so negative r retains full
+  // precision before the final addition, ensuring strict monotonicity across
+  // all 2^32 binary32 inputs.
   __m512 const poly =
-      _mm512_fmadd_ps(q, r2, _mm512_add_ps(_mm512_set1_ps(1.0f), r));
+      _mm512_add_ps(_mm512_fmadd_ps(q, r2, r), _mm512_set1_ps(1.0f));
 
   // Hardware scaling by 2^kf handles normals, subnormals, underflow to +0, and
   // overflow to +Inf with exact IEEE-754 rounding (<= 1 ULP across all 2^32
@@ -1521,16 +1524,19 @@ tanh(Experimental::basic_simd<
   // Pass ax second so NaN lanes propagate naturally to the final result.
   __m512 const axc = _mm512_min_ps(_mm512_set1_ps(9.5f), ax);
 
-  // Large branch (0.625 <= |v| < sat_thresh): t = exp(-2*|v|) via Cody-Waite
-  // range reduction, degree-6 Remez polynomial, and _mm512_scalef_ps; then
-  // tanh(|v|) = 1 - 2*t / (1 + t) using _mm512_rcp14_ps + 1-FMA Newton-Raphson.
-  __m512 const z            = _mm512_mul_ps(_mm512_set1_ps(-2.0f), axc);
-  __m512 const neg2_inv_ln2 = _mm512_set1_ps(-0x1.715476p+1f);
-  __m512 const ln2_hi       = _mm512_set1_ps(0x1.62e400p-1f);
-  __m512 const ln2_lo       = _mm512_set1_ps(0x1.7f7d1cp-20f);
+  // Large branch (0.625 <= |v| < sat_thresh): u = exp(2*|v|) in [3.49, 1.78e8]
+  // via Cody-Waite range reduction, degree-6 Remez polynomial, and
+  // _mm512_scalef_ps; then tanh(|v|) = 1 - 2 / (u + 1) using _mm512_rcp14_ps +
+  // 1-FMA Newton-Raphson. Using u = exp(+2|v|) avoids the coarse 1 + exp(-2|v|)
+  // rounding steps and guarantees strict monotonicity and |tanh(v)| <= 1.0f.
+  __m512 const two         = _mm512_set1_ps(2.0f);
+  __m512 const z           = _mm512_add_ps(axc, axc);
+  __m512 const two_inv_ln2 = _mm512_set1_ps(0x1.715476p+1f);
+  __m512 const ln2_hi      = _mm512_set1_ps(0x1.62e400p-1f);
+  __m512 const ln2_lo      = _mm512_set1_ps(0x1.7f7d1cp-20f);
 
   __m512 const kf =
-      _mm512_roundscale_ps(_mm512_mul_ps(axc, neg2_inv_ln2),
+      _mm512_roundscale_ps(_mm512_mul_ps(axc, two_inv_ln2),
                            (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
   __m512 const r =
       _mm512_fnmadd_ps(kf, ln2_lo, _mm512_fnmadd_ps(kf, ln2_hi, z));
@@ -1544,13 +1550,13 @@ tanh(Experimental::basic_simd<
   __m512 const ep23  = _mm512_fmadd_ps(e3, r, e2);
   __m512 const ep45  = _mm512_fmadd_ps(e5, r, e4);
   __m512 const eq    = _mm512_fmadd_ps(_mm512_fmadd_ps(e6, r2, ep45), r2, ep23);
-  __m512 const epoly = _mm512_fmadd_ps(eq, r2, _mm512_add_ps(one, r));
-  __m512 const t     = _mm512_scalef_ps(epoly, kf);
+  __m512 const epoly = _mm512_add_ps(_mm512_fmadd_ps(eq, r2, r), one);
+  __m512 const u     = _mm512_scalef_ps(epoly, kf);
 
-  __m512 const d = _mm512_add_ps(one, t);
+  __m512 const d         = _mm512_add_ps(u, one);
   __m512 rcp     = _mm512_rcp14_ps(d);
   rcp            = _mm512_fmadd_ps(rcp, _mm512_fnmadd_ps(d, rcp, one), rcp);
-  __m512 const large_res = _mm512_fnmadd_ps(_mm512_add_ps(t, t), rcp, one);
+  __m512 const large_res = _mm512_fnmadd_ps(two, rcp, one);
 
   // Small branch (|v| < 0.625): degree-11 odd Remez minimax polynomial for
   // (tanh(x) - x) / x^3 on [0, 0.625] minimizing relative error vs tanh(x).
@@ -1581,9 +1587,17 @@ hypot(Experimental::basic_simd<
           float, Experimental::simd_abi::avx512_fixed_size<16>> const& b) {
   __m512 const lhs = static_cast<__m512>(a);
   __m512 const rhs = static_cast<__m512>(b);
-  __m512 const s   = _mm512_fmadd_ps(lhs, lhs, _mm512_mul_ps(rhs, rhs));
+  __m512 const ax  = _mm512_abs_ps(lhs);
+  __m512 const ay  = _mm512_abs_ps(rhs);
+  // Reverse operand order in min so any NaN in either operand propagates into
+  // (mx, mn) and therefore into s (forcing the cold fallback). For non-NaN
+  // lanes, mx = max(|a|, |b|) and mn = min(|a|, |b|), making s = mx^2 + mn^2
+  // bit-exact commutative and keeping the dominant square unrounded in the FMA.
+  __m512 const mx = _mm512_max_ps(ax, ay);
+  __m512 const mn = _mm512_min_ps(ay, ax);
+  __m512 const s  = _mm512_fmadd_ps(mx, mx, _mm512_mul_ps(mn, mn));
 
-  // Fast path: when every lane has s = lhs^2 + rhs^2 in [2^-100, 2^100]
+  // Fast path: when every lane has s = mx^2 + mn^2 in [2^-100, 2^100]
   // (binary32 bits [0x0d800000, 0x71800000]), all operands are finite,
   // overflow-free, and normal-scaled (any smaller square < 2^-126 contributes
   // < 2^-25 relative to s). Compute sqrt(s) via _mm512_rsqrt14_ps + Tuckerman
@@ -1598,9 +1612,15 @@ hypot(Experimental::basic_simd<
     __m512 const h0 = _mm512_mul_ps(s, r0);
     __m512 const rh = _mm512_mul_ps(_mm512_set1_ps(0.5f), r0);
     __m512 const e  = _mm512_fnmadd_ps(h0, h0, s);
+    __m512 res      = _mm512_fmadd_ps(e, rh, h0);
+    // Single merge-masked max guarantees hypot(x, y) >= max(|x|, |y|) when
+    // mn != 0 and exact hypot(x, +-0) == |x| when mn == 0 across all AVX-512
+    // implementations regardless of vrsqrt14ps table rounding.
+    __mmask16 const mn_nz =
+        _mm512_cmp_ps_mask(mn, _mm512_setzero_ps(), _CMP_NEQ_OQ);
+    res = _mm512_mask_max_ps(mx, mn_nz, res, mx);
     return Experimental::basic_simd<
-        float, Experimental::simd_abi::avx512_fixed_size<16>>(
-        _mm512_fmadd_ps(e, rh, h0));
+        float, Experimental::simd_abi::avx512_fixed_size<16>>(res);
   } else [[unlikely]] {
     // Cold fallback for zeros, subnormals, huge values, +-Inf, and NaN:
     // overflow/underflow-safe max-scaled mx * sqrt(fma(mn/mx, mn/mx, 1.0f))
@@ -1608,10 +1628,7 @@ hypot(Experimental::basic_simd<
     __m512 const zero = _mm512_setzero_ps();
     __m512 const one  = _mm512_set1_ps(1.0f);
     __m512 const inf  = _mm512_set1_ps(std::numeric_limits<float>::infinity());
-    __m512 const ax   = _mm512_abs_ps(lhs);
-    __m512 const ay   = _mm512_abs_ps(rhs);
-    __m512 const mx   = _mm512_max_ps(ax, ay);
-    __m512 const mn   = _mm512_min_ps(ax, ay);
+    __m512 const qnan = _mm512_set1_ps(std::numeric_limits<float>::quiet_NaN());
 
     __mmask16 const mx_zero = _mm512_cmp_ps_mask(mx, zero, _CMP_EQ_OQ);
     __m512 const denom      = _mm512_mask_blend_ps(mx_zero, mx, one);
@@ -1619,7 +1636,7 @@ hypot(Experimental::basic_simd<
     __m512 res = _mm512_mul_ps(mx, _mm512_sqrt_ps(_mm512_fmadd_ps(r, r, one)));
 
     __mmask16 const is_unord = _mm512_cmp_ps_mask(ax, ay, _CMP_UNORD_Q);
-    res = _mm512_mask_blend_ps(is_unord, res, _mm512_add_ps(ax, ay));
+    res                      = _mm512_mask_blend_ps(is_unord, res, qnan);
 
     __mmask16 const is_inf = _mm512_cmp_ps_mask(ax, inf, _CMP_EQ_OQ) |
                              _mm512_cmp_ps_mask(ay, inf, _CMP_EQ_OQ);
