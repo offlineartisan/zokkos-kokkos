@@ -1836,6 +1836,33 @@ log(Experimental::basic_simd<
       _mm512_log_ps(static_cast<__m512>(a)));
 }
 
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+Experimental::basic_simd<float, Experimental::simd_abi::avx512_fixed_size<16>>
+sin(Experimental::basic_simd<
+    float, Experimental::simd_abi::avx512_fixed_size<16>> const& a) {
+  return Experimental::basic_simd<
+      float, Experimental::simd_abi::avx512_fixed_size<16>>(
+      _mm512_sin_ps(static_cast<__m512>(a)));
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+Experimental::basic_simd<float, Experimental::simd_abi::avx512_fixed_size<16>>
+cos(Experimental::basic_simd<
+    float, Experimental::simd_abi::avx512_fixed_size<16>> const& a) {
+  return Experimental::basic_simd<
+      float, Experimental::simd_abi::avx512_fixed_size<16>>(
+      _mm512_cos_ps(static_cast<__m512>(a)));
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+Experimental::basic_simd<float, Experimental::simd_abi::avx512_fixed_size<16>>
+atan(Experimental::basic_simd<
+     float, Experimental::simd_abi::avx512_fixed_size<16>> const& a) {
+  return Experimental::basic_simd<
+      float, Experimental::simd_abi::avx512_fixed_size<16>>(
+      _mm512_atan_ps(static_cast<__m512>(a)));
+}
+
 #else
 
 KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
@@ -1957,6 +1984,424 @@ log(Experimental::basic_simd<
       float, Experimental::simd_abi::avx512_fixed_size<16>>(res);
 }
 
+namespace Experimental::Impl {
+
+// Self-contained Payne-Hanek range reduction for |x| >= 25000.0f (or lanes
+// sharing a vector with a large/non-finite input). Uses 256 bits of 2/pi
+// with binary64 reconstruction so sin/cos remain <= 1 ULP across all 2^32
+// binary32 inputs with zero libm calls.
+inline float avx512_payne_hanek_trig_f32(float x, bool is_cos) {
+  std::uint32_t const bits    = Kokkos::bit_cast<std::uint32_t>(x);
+  std::uint32_t sign          = bits & 0x80000000u;
+  std::uint32_t const ax_bits = bits & 0x7fffffffu;
+  if (ax_bits >= 0x7f800000u) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  int const exp            = static_cast<int>(ax_bits >> 23) - 127;
+  std::uint32_t const mant = (ax_bits & 0x007fffffu) | 0x00800000u;
+  int const shift          = exp - 23;
+
+  static constexpr std::uint32_t inv_pi_2[8] = {
+      0xa2f9836eu, 0x4e441529u, 0xfc2757d1u, 0xf534ddc0u,
+      0xdb629599u, 0x3c439041u, 0xfe5163abu, 0xdebbc561u,
+  };
+
+  std::uint32_t q = 0;
+  double r        = 0.0;
+  if (shift < 0) {
+    double const ax = static_cast<double>(Kokkos::bit_cast<float>(ax_bits));
+    constexpr double inv_pi2 = 0x1.45f306dc9c883p-1;
+    std::int64_t const ki    = static_cast<std::int64_t>(ax * inv_pi2 + 0.5);
+    double const kd          = static_cast<double>(ki);
+    q                        = static_cast<std::uint32_t>(ki) & 3u;
+    constexpr double pi2_hi  = 0x1.921fb54000000p+0;
+    constexpr double pi2_lo  = 0x1.10b4611a62633p-30;
+    r                        = (ax - kd * pi2_hi) - kd * pi2_lo;
+  } else {
+    int const b0      = (shift >= 2) ? (shift - 2) : 0;
+    int const w0      = b0 / 32;
+    int const bit_off = b0 % 32;
+    std::uint32_t seg[4];
+    for (int j = 0; j < 4; ++j) {
+      int const idx0         = w0 + j;
+      int const idx1         = idx0 + 1;
+      std::uint32_t const hi = (idx0 >= 0 && idx0 < 8) ? inv_pi_2[idx0] : 0u;
+      std::uint32_t const lo = (idx1 >= 0 && idx1 < 8) ? inv_pi_2[idx1] : 0u;
+      seg[j] = (bit_off == 0) ? hi : ((hi << bit_off) | (lo >> (32 - bit_off)));
+    }
+    std::uint64_t const p3 = static_cast<std::uint64_t>(seg[3]) * mant;
+    std::uint64_t const p2 =
+        static_cast<std::uint64_t>(seg[2]) * mant + (p3 >> 32);
+    std::uint64_t const p1 =
+        static_cast<std::uint64_t>(seg[1]) * mant + (p2 >> 32);
+    std::uint64_t const p0 =
+        static_cast<std::uint64_t>(seg[0]) * mant + (p1 >> 32);
+    int const int_pos = 32 - (shift - b0);
+    std::uint64_t const lo64 =
+        ((p1 & 0xffffffffULL) << 32) | (p2 & 0xffffffffULL);
+    std::uint64_t q_raw = p0 >> int_pos;
+    std::uint64_t frac64;
+    if (int_pos == 32) {
+      frac64 = ((p0 & 0xffffffffULL) << 32) | (p1 & 0xffffffffULL);
+    } else {
+      std::uint64_t const mask = (1ULL << int_pos) - 1ULL;
+      frac64 = ((p0 & mask) << (64 - int_pos)) | (lo64 >> int_pos);
+    }
+    std::int64_t const sfrac = static_cast<std::int64_t>(frac64);
+    if (sfrac < 0) q_raw += 1;
+    q                      = static_cast<std::uint32_t>(q_raw & 3ULL);
+    constexpr double scale = 1.57079632679489661923132169163975144 * 0x1p-64;
+    r                      = static_cast<double>(sfrac) * scale;
+  }
+
+  if (is_cos) {
+    q    = (q + 1u) & 3u;
+    sign = 0u;
+  }
+  double const r2 = r * r;
+  double val;
+  if ((q & 1u) == 0u) {
+    double const p =
+        (((((-2.5052108385441718775e-8 * r2 + 2.7557319223985890653e-6) * r2 -
+            1.9841269841269841270e-4) *
+               r2 +
+           8.3333333333333333333e-3) *
+              r2 -
+          1.6666666666666666667e-1) *
+         r2);
+    val = r + r * p;
+  } else {
+    val =
+        1.0 +
+        r2 * (-0.5 + r2 * (4.1666666666666666667e-2 +
+                           r2 * (-1.3888888888888888889e-3 +
+                                 r2 * (2.4801587301587301587e-5 +
+                                       r2 * (-2.7557319223985890653e-7 +
+                                             2.0876756987868098979e-9 * r2)))));
+  }
+  float const fval         = static_cast<float>(val);
+  std::uint32_t const flip = ((q & 2u) << 30) ^ sign;
+  return Kokkos::bit_cast<float>(Kokkos::bit_cast<std::uint32_t>(fval) ^ flip);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline, gnu::cold]]
+#endif
+inline __m512 avx512_payne_hanek_trig_cold(__m512 v, bool is_cos) {
+  alignas(64) float in[16];
+  alignas(64) float out[16];
+  _mm512_store_ps(in, v);
+  for (int i = 0; i < 16; ++i) {
+    out[i] = avx512_payne_hanek_trig_f32(in[i], is_cos);
+  }
+  return _mm512_load_ps(out);
+}
+
+}  // namespace Experimental::Impl
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+Experimental::basic_simd<float, Experimental::simd_abi::avx512_fixed_size<16>>
+sin(Experimental::basic_simd<
+    float, Experimental::simd_abi::avx512_fixed_size<16>> const& a) {
+  __m512 const v          = static_cast<__m512>(a);
+  __m512i const sign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+  __m512i const v_bits    = _mm512_castps_si512(v);
+  __m512i const sign      = _mm512_and_si512(v_bits, sign_mask);
+  __m512i const ax_bits   = _mm512_andnot_si512(sign_mask, v_bits);
+  __m512 const ax         = _mm512_castsi512_ps(ax_bits);
+
+  // Fast path for |x| < 25000.0f (0x46c35000, |k| <= 15915 < 2^14).
+  // Pure AVX-512F integer bit ops avoid requiring AVX-512DQ.
+  __mmask16 const slow_mask =
+      _mm512_cmpge_epu32_mask(ax_bits, _mm512_set1_epi32(0x46c35000));
+  if (_kortestz_mask16_u8(slow_mask, slow_mask)) [[likely]] {
+    __m512 const inv_pi2 = _mm512_set1_ps(0x1.45f306p-1f);
+    __m512 const kf =
+        _mm512_roundscale_ps(_mm512_mul_ps(ax, inv_pi2),
+                             (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    __m512i const k = _mm512_cvtps_epi32(kf);
+
+    __m512 const pi2_0 = _mm512_set1_ps(0x1.920000p+0f);
+    __m512 const pi2_1 = _mm512_set1_ps(0x1.fb8000p-12f);
+    __m512 const pi2_2 = _mm512_set1_ps(-0x1.5e0000p-23f);
+    __m512 const pi2_3 = _mm512_set1_ps(0x1.0b4612p-34f);
+
+    __m512 const d1 =
+        _mm512_fnmadd_ps(kf, pi2_1, _mm512_fnmadd_ps(kf, pi2_0, ax));
+    __m512 const rem  = _mm512_fmadd_ps(kf, pi2_2, _mm512_mul_ps(kf, pi2_3));
+    __m512 const d    = _mm512_sub_ps(d1, rem);
+    __m512 const d_lo = _mm512_fnmadd_ps(
+        kf, pi2_3, _mm512_fnmadd_ps(kf, pi2_2, _mm512_sub_ps(d1, d)));
+    __m512 const s = _mm512_mul_ps(d, d);
+
+    __m512 const s0 = _mm512_set1_ps(-0x1.555556p-3f);
+    __m512 const s1 = _mm512_set1_ps(0x1.111108p-7f);
+    __m512 const s2 = _mm512_set1_ps(-0x1.a00f82p-13f);
+    __m512 const s3 = _mm512_set1_ps(0x1.6cd260p-19f);
+    __m512 const sp = _mm512_fmadd_ps(
+        _mm512_fmadd_ps(_mm512_fmadd_ps(s3, s, s2), s, s1), s, s0);
+
+    __m512 const c0       = _mm512_set1_ps(0x1.55554ap-5f);
+    __m512 const c1       = _mm512_set1_ps(-0x1.6c0c34p-10f);
+    __m512 const c2       = _mm512_set1_ps(0x1.99eb9ap-16f);
+    __m512 const cp       = _mm512_fmadd_ps(_mm512_fmadd_ps(c2, s, c1), s, c0);
+    __m512 const cos_base = _mm512_fmadd_ps(
+        s, _mm512_fmadd_ps(s, cp, _mm512_set1_ps(-0.5f)), _mm512_set1_ps(1.0f));
+    __m512 const sin_r =
+        _mm512_add_ps(d, _mm512_fmadd_ps(_mm512_mul_ps(s, d), sp,
+                                         _mm512_mul_ps(cos_base, d_lo)));
+    __m512 const cos_r = _mm512_fnmadd_ps(d, d_lo, cos_base);
+
+    __mmask16 const use_cos = _mm512_test_epi32_mask(k, _mm512_set1_epi32(1));
+    __m512 const poly       = _mm512_mask_blend_ps(use_cos, sin_r, cos_r);
+    __m512i const qsign =
+        _mm512_slli_epi32(_mm512_and_si512(k, _mm512_set1_epi32(2)), 30);
+    __m512i const total_sign = _mm512_xor_si512(sign, qsign);
+    return Experimental::basic_simd<
+        float, Experimental::simd_abi::avx512_fixed_size<16>>(
+        _mm512_castsi512_ps(
+            _mm512_xor_si512(_mm512_castps_si512(poly), total_sign)));
+  } else [[unlikely]] {
+    return Experimental::basic_simd<
+        float, Experimental::simd_abi::avx512_fixed_size<16>>(
+        Experimental::Impl::avx512_payne_hanek_trig_cold(v, false));
+  }
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+Experimental::basic_simd<float, Experimental::simd_abi::avx512_fixed_size<16>>
+cos(Experimental::basic_simd<
+    float, Experimental::simd_abi::avx512_fixed_size<16>> const& a) {
+  __m512 const v          = static_cast<__m512>(a);
+  __m512i const sign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+  __m512i const ax_bits =
+      _mm512_andnot_si512(sign_mask, _mm512_castps_si512(v));
+  __m512 const ax = _mm512_castsi512_ps(ax_bits);
+
+  __mmask16 const slow_mask =
+      _mm512_cmpge_epu32_mask(ax_bits, _mm512_set1_epi32(0x46c35000));
+  if (_kortestz_mask16_u8(slow_mask, slow_mask)) [[likely]] {
+    __m512 const inv_pi2 = _mm512_set1_ps(0x1.45f306p-1f);
+    __m512 const kf =
+        _mm512_roundscale_ps(_mm512_mul_ps(ax, inv_pi2),
+                             (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    __m512i const k =
+        _mm512_add_epi32(_mm512_cvtps_epi32(kf), _mm512_set1_epi32(1));
+
+    __m512 const pi2_0 = _mm512_set1_ps(0x1.920000p+0f);
+    __m512 const pi2_1 = _mm512_set1_ps(0x1.fb8000p-12f);
+    __m512 const pi2_2 = _mm512_set1_ps(-0x1.5e0000p-23f);
+    __m512 const pi2_3 = _mm512_set1_ps(0x1.0b4612p-34f);
+
+    __m512 const d1 =
+        _mm512_fnmadd_ps(kf, pi2_1, _mm512_fnmadd_ps(kf, pi2_0, ax));
+    __m512 const rem  = _mm512_fmadd_ps(kf, pi2_2, _mm512_mul_ps(kf, pi2_3));
+    __m512 const d    = _mm512_sub_ps(d1, rem);
+    __m512 const d_lo = _mm512_fnmadd_ps(
+        kf, pi2_3, _mm512_fnmadd_ps(kf, pi2_2, _mm512_sub_ps(d1, d)));
+    __m512 const s = _mm512_mul_ps(d, d);
+
+    __m512 const s0 = _mm512_set1_ps(-0x1.555556p-3f);
+    __m512 const s1 = _mm512_set1_ps(0x1.111108p-7f);
+    __m512 const s2 = _mm512_set1_ps(-0x1.a00f82p-13f);
+    __m512 const s3 = _mm512_set1_ps(0x1.6cd260p-19f);
+    __m512 const sp = _mm512_fmadd_ps(
+        _mm512_fmadd_ps(_mm512_fmadd_ps(s3, s, s2), s, s1), s, s0);
+
+    __m512 const c0       = _mm512_set1_ps(0x1.55554ap-5f);
+    __m512 const c1       = _mm512_set1_ps(-0x1.6c0c34p-10f);
+    __m512 const c2       = _mm512_set1_ps(0x1.99eb9ap-16f);
+    __m512 const cp       = _mm512_fmadd_ps(_mm512_fmadd_ps(c2, s, c1), s, c0);
+    __m512 const cos_base = _mm512_fmadd_ps(
+        s, _mm512_fmadd_ps(s, cp, _mm512_set1_ps(-0.5f)), _mm512_set1_ps(1.0f));
+    __m512 const sin_r =
+        _mm512_add_ps(d, _mm512_fmadd_ps(_mm512_mul_ps(s, d), sp,
+                                         _mm512_mul_ps(cos_base, d_lo)));
+    __m512 const cos_r = _mm512_fnmadd_ps(d, d_lo, cos_base);
+
+    __mmask16 const use_cos = _mm512_test_epi32_mask(k, _mm512_set1_epi32(1));
+    __m512 const poly       = _mm512_mask_blend_ps(use_cos, sin_r, cos_r);
+    __m512i const qsign =
+        _mm512_slli_epi32(_mm512_and_si512(k, _mm512_set1_epi32(2)), 30);
+    return Experimental::basic_simd<
+        float, Experimental::simd_abi::avx512_fixed_size<16>>(
+        _mm512_castsi512_ps(
+            _mm512_xor_si512(_mm512_castps_si512(poly), qsign)));
+  } else [[unlikely]] {
+    return Experimental::basic_simd<
+        float, Experimental::simd_abi::avx512_fixed_size<16>>(
+        Experimental::Impl::avx512_payne_hanek_trig_cold(v, true));
+  }
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+Experimental::basic_simd<float, Experimental::simd_abi::avx512_fixed_size<16>>
+atan(Experimental::basic_simd<
+     float, Experimental::simd_abi::avx512_fixed_size<16>> const& a) {
+  __m512 const v          = static_cast<__m512>(a);
+  __m512i const sign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+  __m512i const v_bits    = _mm512_castps_si512(v);
+  __m512i const sign      = _mm512_and_si512(v_bits, sign_mask);
+  __m512 const ax = _mm512_castsi512_ps(_mm512_andnot_si512(sign_mask, v_bits));
+  __m512 const one = _mm512_set1_ps(1.0f);
+
+  // 3-region reduction to |s| <= tan(pi/8) = sqrt(2) - 1:
+  //   |x| <= tan(pi/8)          -> s = |x|,               off = 0
+  //   tan(pi/8) < |x| <= 1+sq2  -> s = (|x|-1)/(|x|+1),   off = pi/4
+  //   |x| > 1 + sqrt(2)         -> s = -1 / |x|,          off = pi/2
+  __mmask16 const gt_t1 =
+      _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0x1.a8279ap-2f), _CMP_GT_OQ);
+  __mmask16 const gt_t2 =
+      _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0x1.3504f4p+1f), _CMP_GT_OQ);
+
+  __m512 num = _mm512_mask_sub_ps(ax, gt_t1, ax, one);
+  num        = _mm512_mask_blend_ps(gt_t2, num, _mm512_set1_ps(-1.0f));
+  __m512 den = _mm512_mask_add_ps(one, gt_t1, ax, one);
+  den        = _mm512_mask_blend_ps(gt_t2, den, ax);
+
+  __m512 const s  = _mm512_div_ps(num, den);
+  __m512 const t  = _mm512_mul_ps(s, s);
+  __m512 const t2 = _mm512_mul_ps(t, t);
+
+  // Compensated division residual s_lo for Region 1 (where ax + 1 rounds) and
+  // Region 2 (where -1 / ax rounds), using exact TwoSum(ax, 1) and a single
+  // fast reciprocal. Guarantees <= 1 ULP and strict monotonicity over all 2^32.
+  __mmask16 const is_reg1 = static_cast<__mmask16>(gt_t1 & ~gt_t2);
+  __mmask16 const is_fin =
+      _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0x1p+25f), _CMP_LT_OQ);
+  __m512 const bb = _mm512_sub_ps(den, ax);
+  __m512 const den_lo =
+      _mm512_maskz_add_ps(is_reg1, _mm512_sub_ps(ax, _mm512_sub_ps(den, bb)),
+                          _mm512_sub_ps(one, bb));
+  __m512 const den_safe = _mm512_mask_blend_ps(is_fin, one, den);
+  __m512 const s_safe   = _mm512_maskz_mov_ps(is_fin, s);
+  __m512 const num_safe = _mm512_maskz_mov_ps(is_fin, num);
+  __m512 const s_rem    = _mm512_fnmadd_ps(
+      s_safe, den_lo, _mm512_fnmadd_ps(s_safe, den_safe, num_safe));
+  __m512 const s_lo =
+      _mm512_maskz_mul_ps(is_fin, s_rem, _mm512_rcp14_ps(den_safe));
+  __m512 const s_corr = _mm512_fnmadd_ps(s_lo, t, s_lo);
+
+  // Degree-11 odd minimax polynomial on |s| <= sqrt(2) - 1 (0.050 ULP).
+  __m512 const a0 = _mm512_set1_ps(-0x1.55554ap-2f);
+  __m512 const a1 = _mm512_set1_ps(0x1.999196p-3f);
+  __m512 const a2 = _mm512_set1_ps(-0x1.23b524p-3f);
+  __m512 const a3 = _mm512_set1_ps(0x1.b1ec36p-4f);
+  __m512 const a4 = _mm512_set1_ps(-0x1.f1eda8p-5f);
+
+  __m512 const p01 = _mm512_fmadd_ps(a1, t, a0);
+  __m512 const p23 = _mm512_fmadd_ps(a3, t, a2);
+  __m512 const u   = _mm512_fmadd_ps(_mm512_fmadd_ps(a4, t2, p23), t2, p01);
+  __m512 const poly_tail = _mm512_mul_ps(_mm512_mul_ps(s, t), u);
+
+  __m512 off_hi = _mm512_mask_blend_ps(gt_t1, _mm512_setzero_ps(),
+                                       _mm512_set1_ps(0x1.921fb6p-1f));
+  off_hi = _mm512_mask_blend_ps(gt_t2, off_hi, _mm512_set1_ps(0x1.921fb6p+0f));
+  __m512 off_lo = _mm512_mask_blend_ps(gt_t1, _mm512_setzero_ps(),
+                                       _mm512_set1_ps(-0x1.777a5cp-26f));
+  off_lo =
+      _mm512_mask_blend_ps(gt_t2, off_lo, _mm512_set1_ps(-0x1.777a5cp-25f));
+
+  // FastTwoSum(off_hi, s) preserves <= 1 ULP and strict monotonicity across
+  // all 2^32 binary32 inputs, including atan(+-Inf) = +-pi/2.
+  __m512 const hi   = _mm512_add_ps(off_hi, s);
+  __m512 const lo   = _mm512_add_ps(_mm512_sub_ps(off_hi, hi), s);
+  __m512 const tail = _mm512_add_ps(_mm512_add_ps(lo, s_corr),
+                                    _mm512_add_ps(poly_tail, off_lo));
+  __m512 const res  = _mm512_add_ps(hi, tail);
+  __m512 const signed_res =
+      _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(res), sign));
+  __mmask16 const is_nan = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+  return Experimental::basic_simd<
+      float, Experimental::simd_abi::avx512_fixed_size<16>>(
+      _mm512_mask_add_ps(signed_res, is_nan, v, v));
+}
+
+KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+Experimental::basic_simd<float, Experimental::simd_abi::avx512_fixed_size<16>>
+cbrt(Experimental::basic_simd<
+     float, Experimental::simd_abi::avx512_fixed_size<16>> const& a) {
+  __m512 const v          = static_cast<__m512>(a);
+  __m512i const sign_mask = _mm512_set1_epi32(static_cast<int>(0x80000000u));
+  __m512i const v_bits    = _mm512_castps_si512(v);
+  __m512i const sign      = _mm512_and_si512(v_bits, sign_mask);
+  __m512i const ax_bits   = _mm512_andnot_si512(sign_mask, v_bits);
+  __m512 const ax         = _mm512_castsi512_ps(ax_bits);
+
+  __mmask16 const is_sub =
+      _mm512_cmplt_epu32_mask(ax_bits, _mm512_set1_epi32(0x00800000));
+  __m512 const ax_s =
+      _mm512_mask_mul_ps(ax, is_sub, ax, _mm512_set1_ps(0x1p+24f));
+  __m512i const ax_s_bits = _mm512_castps_si512(ax_s);
+
+  __m512i const raw_exp = _mm512_srli_epi32(ax_s_bits, 23);
+  __m512i const bias = _mm512_mask_blend_epi32(is_sub, _mm512_set1_epi32(0x7e),
+                                               _mm512_set1_epi32(0x7e + 24));
+  __m512i const e    = _mm512_sub_epi32(raw_exp, bias);
+  __m512 const d     = _mm512_castsi512_ps(_mm512_or_si512(
+      _mm512_and_si512(ax_s_bits, _mm512_set1_epi32(0x007fffff)),
+      _mm512_set1_epi32(0x3f000000)));  // d in [0.5, 1.0)
+
+  // Exact floor division of e in [-149, 128] by 3: u = e + 150 in [1, 278].
+  __m512i const u = _mm512_add_epi32(e, _mm512_set1_epi32(150));
+  __m512i const qu =
+      _mm512_srli_epi32(_mm512_mullo_epi32(u, _mm512_set1_epi32(21846)), 16);
+  __m512i const re =
+      _mm512_sub_epi32(u, _mm512_add_epi32(_mm512_slli_epi32(qu, 1), qu));
+  __m512i const q_exp = _mm512_sub_epi32(qu, _mm512_set1_epi32(50));
+
+  __mmask16 const is_r1 = _mm512_cmpeq_epi32_mask(re, _mm512_set1_epi32(1));
+  __mmask16 const is_r2 = _mm512_cmpeq_epi32_mask(re, _mm512_set1_epi32(2));
+  __m512 q_hi           = _mm512_mask_blend_ps(is_r1, _mm512_set1_ps(1.0f),
+                                               _mm512_set1_ps(0x1.428a30p+0f));
+  q_hi = _mm512_mask_blend_ps(is_r2, q_hi, _mm512_set1_ps(0x1.965feap+0f));
+  __m512 q_lo = _mm512_mask_blend_ps(is_r1, _mm512_setzero_ps(),
+                                     _mm512_set1_ps(-0x1.9ca35ep-26f));
+  q_lo = _mm512_mask_blend_ps(is_r2, q_lo, _mm512_set1_ps(0x1.4f5b90p-26f));
+
+  // Direct degree-8 Estrin minimax for cbrt(0.75 + t) on t = d - 0.75 in
+  // [-0.25, 0.25) (exact by Sterbenz's lemma; max rel error 0.086 ULP).
+  __m512 const t    = _mm512_sub_ps(d, _mm512_set1_ps(0.75f));
+  __m512 const t2   = _mm512_mul_ps(t, t);
+  __m512 const t4   = _mm512_mul_ps(t2, t2);
+  __m512 const p12  = _mm512_fmadd_ps(_mm512_set1_ps(-0x1.6f8cfap-3f), t,
+                                      _mm512_set1_ps(0x1.9d7eecp-2f));
+  __m512 const p34  = _mm512_fmadd_ps(_mm512_set1_ps(-0x1.e44f3ep-4f), t,
+                                      _mm512_set1_ps(0x1.104dd4p-3f));
+  __m512 const p56  = _mm512_fmadd_ps(_mm512_set1_ps(-0x1.dfb8dcp-4f), t,
+                                      _mm512_set1_ps(0x1.d42dc2p-4f));
+  __m512 const p78  = _mm512_fmadd_ps(_mm512_set1_ps(-0x1.7927f6p-3f), t,
+                                      _mm512_set1_ps(0x1.3dee10p-3f));
+  __m512 const plo  = _mm512_fmadd_ps(p34, t2, p12);
+  __m512 const phi  = _mm512_fmadd_ps(p78, t2, p56);
+  __m512 const poly = _mm512_fmadd_ps(phi, t4, plo);
+
+  // Two-part (m_hi, m_lo) * (q_hi, q_lo) keeps total error <= 1 ULP and
+  // guarantees strict monotonicity across all 2^32 binary32 inputs.
+  __m512 const cb0_hi = _mm512_set1_ps(0x1.d12ed0p-1f);
+  __m512 const cb0_lo = _mm512_set1_ps(0x1.5e3450p-26f);
+  __m512 const delta  = _mm512_fmadd_ps(t, poly, cb0_lo);
+  __m512 const m_hi   = _mm512_add_ps(cb0_hi, delta);
+  __m512 const m_lo   = _mm512_add_ps(_mm512_sub_ps(cb0_hi, m_hi), delta);
+
+  __m512 const scaled_m = _mm512_fmadd_ps(
+      m_hi, q_hi, _mm512_fmadd_ps(m_hi, q_lo, _mm512_mul_ps(m_lo, q_hi)));
+  __m512i const res_bits =
+      _mm512_or_si512(_mm512_add_epi32(_mm512_castps_si512(scaled_m),
+                                       _mm512_slli_epi32(q_exp, 23)),
+                      sign);
+  __m512 const res = _mm512_castsi512_ps(res_bits);
+
+  __mmask16 const is_zero =
+      _mm512_cmpeq_epi32_mask(ax_bits, _mm512_setzero_si512());
+  __mmask16 const is_inf_nan =
+      _mm512_cmpge_epu32_mask(ax_bits, _mm512_set1_epi32(0x7f800000));
+  __mmask16 const is_special = static_cast<__mmask16>(is_zero | is_inf_nan);
+  return Experimental::basic_simd<
+      float, Experimental::simd_abi::avx512_fixed_size<16>>(
+      _mm512_mask_add_ps(res, is_special, v, v));
+}
+
 #endif
 
 KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
@@ -2011,7 +2456,7 @@ tanh(Experimental::basic_simd<
   __m512 const epoly = _mm512_add_ps(_mm512_fmadd_ps(eq, r2, r), one);
   __m512 const u     = _mm512_scalef_ps(epoly, kf);
 
-  __m512 const d         = _mm512_add_ps(u, one);
+  __m512 const d = _mm512_add_ps(u, one);
   __m512 rcp     = _mm512_rcp14_ps(d);
   rcp            = _mm512_fmadd_ps(rcp, _mm512_fnmadd_ps(d, rcp, one), rcp);
   __m512 const large_res = _mm512_fnmadd_ps(two, rcp, one);

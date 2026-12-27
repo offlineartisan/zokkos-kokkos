@@ -2046,6 +2046,339 @@ TEST(KOKKOS_SIMD_TEST_SUITE, host_double_math_invariants) {
   host_check_double_math_invariants_all_abis(test_host_abi_set());
 }
 
+template <typename Abi>
+inline void host_check_float_trig_cbrt_invariants() {
+  if constexpr (is_simd_avail_v<float, Abi>) {
+    using simd_type           = Kokkos::Experimental::basic_simd<float, Abi>;
+    using size_type           = Kokkos::Experimental::Impl::simd_size_t;
+    constexpr size_type width = simd_type::size();
+
+    float const qnan = std::numeric_limits<float>::quiet_NaN();
+    float const snan = std::numeric_limits<float>::signaling_NaN();
+    float const pinf = std::numeric_limits<float>::infinity();
+    float const ninf = -pinf;
+    float const fmax = std::numeric_limits<float>::max();
+    float const fmin = std::numeric_limits<float>::min();
+    float const fden = std::numeric_limits<float>::denorm_min();
+
+    // 1. sin & cos: <= 1 ULP across small, medium, Cody-Waite boundary (25000),
+    //    Payne-Hanek large range (up to FLT_MAX), mixed fast/cold vectors,
+    //    bit-exact odd/even symmetry, |val| <= 1, and exact +-0 / +-Inf / NaN.
+    {
+      std::vector<float> trig_in = {0.0f,
+                                    -0.0f,
+                                    fden,
+                                    -fden,
+                                    1.0e-20f,
+                                    -1.0e-20f,
+                                    fmin,
+                                    -fmin,
+                                    0.1f,
+                                    -0.1f,
+                                    0.5f,
+                                    -0.5f,
+                                    0.785398185f,
+                                    -0.785398185f,
+                                    1.57079637f,
+                                    -1.57079637f,
+                                    3.14159274f,
+                                    -3.14159274f,
+                                    6.28318548f,
+                                    -6.28318548f,
+                                    100.0f,
+                                    -100.0f,
+                                    1000.0f,
+                                    -1000.0f,
+                                    24999.0f,
+                                    -24999.0f,
+                                    24999.998f,
+                                    -24999.998f,
+                                    25000.0f,
+                                    -25000.0f,
+                                    25000.002f,
+                                    -25000.002f,
+                                    65536.0f,
+                                    -65536.0f,
+                                    1.0e6f,
+                                    -1.0e6f,
+                                    4194304.0f,
+                                    -4194304.0f,
+                                    8388607.5f,
+                                    -8388607.5f,
+                                    8388608.0f,
+                                    -8388608.0f,
+                                    16777216.0f,
+                                    -16777216.0f,
+                                    0x1.6a8822p+22f,
+                                    -0x1.6a8822p+22f,
+                                    1.0e10f,
+                                    -1.0e10f,
+                                    1.0e20f,
+                                    -1.0e20f,
+                                    1.0e30f,
+                                    -1.0e30f,
+                                    0x1.d971b6p+127f,
+                                    -0x1.d971b6p+127f,
+                                    fmax,
+                                    -fmax,
+                                    pinf,
+                                    ninf,
+                                    qnan,
+                                    -qnan,
+                                    snan};
+      // Dense sweep around multiples of pi/2 up to the Cody-Waite crossover
+      for (int k = 0; k <= 160; ++k) {
+        float const base =
+            static_cast<float>(static_cast<double>(k) * 1.5707963267948966);
+        trig_in.push_back(std::nextafter(base, -pinf));
+        trig_in.push_back(base);
+        trig_in.push_back(std::nextafter(base, pinf));
+      }
+      for (int i = 0; i <= 256; ++i) {
+        float const x = 24990.0f + static_cast<float>(i) * 0.08f;
+        trig_in.push_back(x);
+        trig_in.push_back(-x);
+      }
+
+      auto check_trig_vec = [&](std::vector<float> const& xs) {
+        for (std::size_t i = 0; i < xs.size(); i += width) {
+          float buf[width];
+          float nbuf[width];
+          std::size_t const nlanes =
+              Kokkos::min<std::size_t>(width, xs.size() - i);
+          for (std::size_t lane = 0; lane < width; ++lane) {
+            float const x = (lane < nlanes) ? xs[i + lane] : 0.25f;
+            buf[lane]     = x;
+            nbuf[lane]    = -x;
+          }
+          simd_type const vx(buf, Kokkos::Experimental::simd_flag_default);
+          simd_type const vnx(nbuf, Kokkos::Experimental::simd_flag_default);
+          simd_type const vs  = Kokkos::sin(vx);
+          simd_type const vns = Kokkos::sin(vnx);
+          simd_type const vc  = Kokkos::cos(vx);
+          simd_type const vnc = Kokkos::cos(vnx);
+          for (std::size_t lane = 0; lane < nlanes; ++lane) {
+            auto const li = static_cast<size_type>(lane);
+            float const x = buf[lane];
+            float const s = vs[li];
+            float const c = vc[li];
+            host_check_float_ulp(s, std::sin(static_cast<double>(x)), 1u, true,
+                                 "sin", x);
+            host_check_float_ulp(c, std::cos(static_cast<double>(x)), 1u, true,
+                                 "cos", x);
+            if (std::isfinite(x)) {
+              EXPECT_LE(std::fabs(s), 1.0f) << "sin(" << x << ") out of [-1,1]";
+              EXPECT_LE(std::fabs(c), 1.0f) << "cos(" << x << ") out of [-1,1]";
+              EXPECT_EQ(std::bit_cast<std::uint32_t>(vns[li]),
+                        std::bit_cast<std::uint32_t>(s) ^ 0x80000000u)
+                  << "sin odd symmetry violated at " << x;
+              EXPECT_EQ(std::bit_cast<std::uint32_t>(vnc[li]),
+                        std::bit_cast<std::uint32_t>(c))
+                  << "cos even symmetry violated at " << x;
+            }
+          }
+        }
+      };
+
+      check_trig_vec(trig_in);
+
+      // Explicitly test mixed fast-path and cold-path lanes in the same vector.
+      std::vector<float> mixed = {
+          0.0f,     -0.0f,    fden, -fden, 0.5f, -1.25f, 100.0f, 1.0e20f,
+          -24999.f, 25000.0f, fmax, -fmax, pinf, ninf,   qnan,   3.14159274f};
+      check_trig_vec(mixed);
+    }
+
+    // 2. atan(float): <= 1 ULP, odd symmetry, |atan(x)| <= pi/2, exact
+    //    atan(+-Inf) == +-pi/2, and strict monotonicity across region seams.
+    {
+      std::vector<float> atan_in = {
+          0.0f,          -0.0f,         fden,         -fden,
+          1.0e-10f,      -1.0e-10f,     fmin,         -fmin,
+          0.414213538f,  0.414213568f,  0.414213598f, 0.414213806f,
+          -0.414213568f, -0.414213806f, 1.0f,         -1.0f,
+          2.41421342f,   2.41421366f,   2.41421390f,  -2.41421366f,
+          10.0f,         -10.0f,        1.0e4f,       -1.0e4f,
+          1.0e8f,        -1.0e8f,       fmax,         -fmax,
+          pinf,          ninf,          qnan,         -qnan,
+          snan};
+      constexpr float pi2_f = 0x1.921fb6p+0f;
+      for (std::size_t i = 0; i < atan_in.size(); i += width) {
+        float buf[width];
+        float nbuf[width];
+        std::size_t const nlanes =
+            Kokkos::min<std::size_t>(width, atan_in.size() - i);
+        for (std::size_t lane = 0; lane < width; ++lane) {
+          float const x = (lane < nlanes) ? atan_in[i + lane] : 0.0f;
+          buf[lane]     = x;
+          nbuf[lane]    = -x;
+        }
+        simd_type const vx(buf, Kokkos::Experimental::simd_flag_default);
+        simd_type const vnx(nbuf, Kokkos::Experimental::simd_flag_default);
+        simd_type const va  = Kokkos::atan(vx);
+        simd_type const vna = Kokkos::atan(vnx);
+        for (std::size_t lane = 0; lane < nlanes; ++lane) {
+          auto const li = static_cast<size_type>(lane);
+          float const x = buf[lane];
+          float const y = va[li];
+          host_check_float_ulp(y, std::atan(static_cast<double>(x)), 1u, true,
+                               "atan", x);
+          if (!std::isnan(x)) {
+            EXPECT_LE(std::fabs(y), pi2_f) << "atan(" << x << ") > pi/2";
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(vna[li]),
+                      std::bit_cast<std::uint32_t>(y) ^ 0x80000000u)
+                << "atan odd symmetry violated at " << x;
+          }
+        }
+      }
+
+      float const atan_centers[] = {0.0f,           0x1.a8279ap-2f, 1.0f,
+                                    0x1.3504f4p+1f, 10.0f,          1.0e7f};
+      for (float center : atan_centers) {
+        std::vector<float> xs;
+        float cur = center;
+        for (int s = 0; s < 64; ++s) cur = std::nextafter(cur, -pinf);
+        for (int s = 0; s < 129; ++s) {
+          xs.push_back(cur);
+          cur = std::nextafter(cur, pinf);
+        }
+        std::vector<float> ys(xs.size());
+        for (std::size_t i = 0; i < xs.size(); i += width) {
+          float buf[width];
+          std::size_t const nlanes =
+              Kokkos::min<std::size_t>(width, xs.size() - i);
+          for (std::size_t lane = 0; lane < width; ++lane) {
+            buf[lane] = (lane < nlanes) ? xs[i + lane] : xs.back();
+          }
+          simd_type const vr = Kokkos::atan(
+              simd_type(buf, Kokkos::Experimental::simd_flag_default));
+          for (std::size_t lane = 0; lane < nlanes; ++lane) {
+            ys[i + lane] = vr[static_cast<size_type>(lane)];
+          }
+        }
+        for (std::size_t i = 1; i < xs.size(); ++i) {
+          EXPECT_LE(ys[i - 1], ys[i])
+              << "atan monotonicity violated at " << xs[i - 1] << " -> "
+              << ys[i - 1] << " vs " << xs[i] << " -> " << ys[i];
+        }
+      }
+    }
+
+    // 3. cbrt(float): <= 1 ULP across subnormals/normals/FLT_MAX, odd symmetry,
+    //    exact +-0 / +-Inf / NaN, and strict monotonicity across exponent
+    //    seams.
+    {
+      std::vector<float> cbrt_in = {0.0f,
+                                    -0.0f,
+                                    fden,
+                                    -fden,
+                                    fden * 8.f,
+                                    -fden * 8.f,
+                                    std::nextafter(fmin, 0.0f),
+                                    fmin,
+                                    -fmin,
+                                    0.125f,
+                                    -0.125f,
+                                    0.5f,
+                                    -0.5f,
+                                    0.75f,
+                                    -0.75f,
+                                    1.0f,
+                                    -1.0f,
+                                    2.0f,
+                                    -2.0f,
+                                    4.0f,
+                                    -4.0f,
+                                    8.0f,
+                                    -8.0f,
+                                    27.0f,
+                                    -27.0f,
+                                    1.0e20f,
+                                    -1.0e20f,
+                                    fmax,
+                                    -fmax,
+                                    pinf,
+                                    ninf,
+                                    qnan,
+                                    -qnan,
+                                    snan};
+      for (int e = -149; e <= 127; e += 3) {
+        float const v = std::ldexp(1.0f, e);
+        cbrt_in.push_back(v);
+        cbrt_in.push_back(-v);
+      }
+      for (std::size_t i = 0; i < cbrt_in.size(); i += width) {
+        float buf[width];
+        float nbuf[width];
+        std::size_t const nlanes =
+            Kokkos::min<std::size_t>(width, cbrt_in.size() - i);
+        for (std::size_t lane = 0; lane < width; ++lane) {
+          float const x = (lane < nlanes) ? cbrt_in[i + lane] : 1.0f;
+          buf[lane]     = x;
+          nbuf[lane]    = -x;
+        }
+        simd_type const vx(buf, Kokkos::Experimental::simd_flag_default);
+        simd_type const vnx(nbuf, Kokkos::Experimental::simd_flag_default);
+        simd_type const vc  = Kokkos::cbrt(vx);
+        simd_type const vnc = Kokkos::cbrt(vnx);
+        for (std::size_t lane = 0; lane < nlanes; ++lane) {
+          auto const li = static_cast<size_type>(lane);
+          float const x = buf[lane];
+          float const y = vc[li];
+          host_check_float_ulp(y, std::cbrt(static_cast<double>(x)), 1u, true,
+                               "cbrt", x);
+          if (!std::isnan(x)) {
+            EXPECT_EQ(std::bit_cast<std::uint32_t>(vnc[li]),
+                      std::bit_cast<std::uint32_t>(y) ^ 0x80000000u)
+                << "cbrt odd symmetry violated at " << x;
+          }
+        }
+      }
+
+      float const cbrt_centers[] = {0.0f,  fmin, 0.125f, 0.25f, 0.5f,
+                                    0.75f, 1.0f, 2.0f,   4.0f,  8.0f};
+      for (float center : cbrt_centers) {
+        std::vector<float> xs;
+        float cur = center;
+        for (int s = 0; s < 64; ++s) cur = std::nextafter(cur, -pinf);
+        for (int s = 0; s < 129; ++s) {
+          xs.push_back(cur);
+          cur = std::nextafter(cur, pinf);
+        }
+        std::vector<float> ys(xs.size());
+        for (std::size_t i = 0; i < xs.size(); i += width) {
+          float buf[width];
+          std::size_t const nlanes =
+              Kokkos::min<std::size_t>(width, xs.size() - i);
+          for (std::size_t lane = 0; lane < width; ++lane) {
+            buf[lane] = (lane < nlanes) ? xs[i + lane] : xs.back();
+          }
+          simd_type const vr = Kokkos::cbrt(
+              simd_type(buf, Kokkos::Experimental::simd_flag_default));
+          for (std::size_t lane = 0; lane < nlanes; ++lane) {
+            ys[i + lane] = vr[static_cast<size_type>(lane)];
+          }
+        }
+        for (std::size_t i = 1; i < xs.size(); ++i) {
+          EXPECT_LE(ys[i - 1], ys[i])
+              << "cbrt monotonicity violated at " << xs[i - 1] << " -> "
+              << ys[i - 1] << " vs " << xs[i] << " -> " << ys[i];
+        }
+      }
+    }
+  }
+}
+
+template <typename... Abis>
+inline void host_check_float_trig_cbrt_invariants_all_abis(
+    Kokkos::Experimental::Impl::abi_set<Abis...>) {
+  (host_check_float_trig_cbrt_invariants<Abis>(), ...);
+}
+
+TEST(KOKKOS_SIMD_TEST_SUITE, host_float_trig_cbrt_invariants) {
+  host_check_float_trig_cbrt_invariants_all_abis(test_host_abi_set());
+}
+
 KOKKOS_SIMD_DEVICE_TEST(KOKKOS_SIMD_TEST_SUITE, device_math_ops) {
 #if defined(KOKKOS_IMPL_32BIT)
   // FIXME_GCC: Floating point comparisons fail in a 32-bit build

@@ -118,8 +118,8 @@
   template <typename From>                                                  \
   KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION auto                                \
   IMPL_OPS<TO, ABI, simd_host_tag>::convert_from(                           \
-      simd_vector_t<From, ABI, simd_host_tag> v)                            \
-      ->typename IMPL_OPS<TO, ABI, simd_host_tag>::vector_type {            \
+      simd_vector_t<From, ABI, simd_host_tag> v) ->                         \
+      typename IMPL_OPS<TO, ABI, simd_host_tag>::vector_type {              \
     using from_native_ops = IMPL_OPS<From, ABI, simd_host_tag>;             \
     return gen([&](simd_size_t i) {                                         \
       return static_cast<TO>(from_native_ops::extract(v, i));               \
@@ -131,8 +131,8 @@
   template <typename From>                                                    \
   KOKKOS_FORCEINLINE_FUNCTION auto                                            \
   IMPL_OPS<TO, ABI, simd_device_tag>::convert_from(                           \
-      simd_vector_t<From, ABI, simd_device_tag> v)                            \
-      ->typename IMPL_OPS<TO, ABI, simd_device_tag>::vector_type {            \
+      simd_vector_t<From, ABI, simd_device_tag> v) ->                         \
+      typename IMPL_OPS<TO, ABI, simd_device_tag>::vector_type {              \
     using from_native_ops = IMPL_OPS<From, ABI, simd_device_tag>;             \
     return gen(KOKKOS_LAMBDA(simd_size_t i) {                                 \
       return static_cast<TO>(from_native_ops::extract(v, i));                 \
@@ -443,6 +443,9 @@
   KOKKOS_SIMD_IMPL_DEFINE_MATH_UNARY_FN(log, DATA_TYPE, ABI)       \
   KOKKOS_SIMD_IMPL_DEFINE_MATH_UNARY_FN(log2, DATA_TYPE, ABI)      \
   KOKKOS_SIMD_IMPL_DEFINE_MATH_UNARY_FN(sqrt, DATA_TYPE, ABI)      \
+  KOKKOS_SIMD_IMPL_DEFINE_MATH_UNARY_FN(sin, DATA_TYPE, ABI)       \
+  KOKKOS_SIMD_IMPL_DEFINE_MATH_UNARY_FN(cos, DATA_TYPE, ABI)       \
+  KOKKOS_SIMD_IMPL_DEFINE_MATH_UNARY_FN(atan, DATA_TYPE, ABI)      \
   KOKKOS_SIMD_IMPL_DEFINE_MATH_UNARY_FN(tanh, DATA_TYPE, ABI)      \
   KOKKOS_SIMD_IMPL_DEFINE_MATH_BINARY_FN(hypot, DATA_TYPE, ABI)    \
   KOKKOS_SIMD_IMPL_DEFINE_MATH_TERNARY_FN(fma, DATA_TYPE, ABI)     \
@@ -459,9 +462,9 @@
   KOKKOS_DEPRECATED_WITH_COMMENT("Use select instead.")                       \
   KOKKOS_FORCEINLINE_FUNCTION                                                 \
       Experimental::basic_simd<T, Experimental::simd_abi::avx2_fixed_size<N>> \
-      FN(Experimental::basic_simd_mask<                                       \
-             T, Experimental::simd_abi::avx2_fixed_size<N>> const& a,         \
-         Args const&... args)                                                 \
+          FN(Experimental::basic_simd_mask<                                   \
+                 T, Experimental::simd_abi::avx2_fixed_size<N>> const& a,     \
+             Args const&... args)                                             \
     requires requires(                                                        \
         Experimental::basic_simd_mask<                                        \
             T, Experimental::simd_abi::avx2_fixed_size<N>> const& m,          \
