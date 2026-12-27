@@ -1,0 +1,953 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.dsp_core.specs.Lemmas.Canon use canon
+from Rattle.dsp_core.specs.Lemmas.ErrorFloats use IsFinite, huge, real, tiny
+from Rattle.dsp_core.specs.Lemmas.ErrorLinear use atom, follows, linear, ◌&◌, ◌≤±◌
+from Rattle.dsp_core.specs.Lemmas.Estimate use add_product, check, given, mul, sub
+from Rattle.dsp_core.specs.Lemmas.FloatMinMax use
+    absmax_step_nonneg, amax_nonneg, eq_absmax_step_congr, eq_absmax_step_swap, eq_amax_assoc,
+    eq_amax_comm, eq_amax_congr, float_nonneg_eq_refl, float_nonneg_eq_sym, float_nonneg_eq_trans
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use elem_lane_f32, simd_abs, simd_lt, simd_select
+from Rattle.dsp_core.specs.Lemmas.SimdLanes64 use
+    clane_f64_set_other, clane_f64_set_same, elem_lane_f64, simd_abs64, simd_lt64, simd_select64
+from Rattle.dsp_core.specs.Lemmas.Near use Near, Near-self, ulp
+from Rattle.kokkos_simd_extra.crate.invariants use hmax4, hmax8
+use Rattle.kokkos_simd_extra.crate.needs
+from Rattle.kokkos_simd_extra.specs use
+    aabb_max_spec, absmax_fold32, absmax_fold64, absmax_step, clane_f64, conj_cmul_fma64,
+    float_nonneg_eq, is_nonneg_float, lane_f32, lane_f64
+from Rattle.sleef_base.specs use
+    sleef_atan_c0, sleef_atan_c1, sleef_atan_c2, sleef_atan_c3, sleef_atan_c4, sleef_atan_c5,
+    sleef_atan_c6, sleef_atan_c7, sleef_atan_poly_fma32, sleef_sin_c0,
+    sleef_sin_c1, sleef_sin_c2, sleef_sin_c3, sleef_sin_poly_fma32
+from RattleIeee.Arithmetic use mul as fmul, mul_add, sub as fsub
+from RattleIeee.Float use Float, binary32, canonicalize
+from native.List use elements, get_elem?, length, length-set, lengths, set
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use whole, ◌*◌, ◌+◌ as ◌+ℝ◌, ◌-◌ as ◌-ℝ◌, ◌≤◌ as ◌≤ℝ◌
+from std.Bool use cond
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, auto, canon, lanes, length-set)
+
+-- ============================================================================
+-- Regime C ℝ forward-error theorems for @rattle_dsp_proofs//math_f32/sleef_opt
+-- (0 axioms, composing dsp_core Near/Estimate with sleef_base FMA specs)
+-- ============================================================================
+
+mod _ where
+  unfolding follows
+
+  -- 1. Forward error of `sleef_sin_poly_fma32 d s` (used by sinf_u35_opt & cosf_u35_opt):
+  --    u1 = fma(c3, s, c2), u2 = fma(u1, s, c1), u3 = fma(u2, s, c0),
+  --    res = fma(s * u3, d, d)
+  pub kokkos_sleef_sin_poly_fma32_near :
+      (d s : Float) (sd sc : ℝ)
+      → IsFinite d → IsFinite s
+      → IsFinite sleef_sin_c3 → IsFinite sleef_sin_c2 → IsFinite sleef_sin_c1 → IsFinite sleef_sin_c0
+      → (real d ≤± sd) × (real s ≤± whole 1)
+      → (real sleef_sin_c3 ≤± sc) × (real sleef_sin_c2 ≤± sc)
+        × (real sleef_sin_c1 ≤± sc) × (real sleef_sin_c0 ≤± sc)
+      → (whole 4 * tiny ≤ℝ sc) × (whole 4 * sc ≤ℝ huge)
+      → (whole 4 * tiny ≤ℝ sc * sd) × (whole 4 * tiny ≤ℝ sd) × (whole 4 * sc * sd +ℝ sd ≤ℝ huge)
+      → Near (whole 4 * sc * sd +ℝ sd) (ulp binary32 * (whole 19 * sc * sd +ℝ sd))
+          (sleef_sin_poly_fma32 d s)
+          (real d +ℝ (real s * (real sleef_sin_c0 +ℝ (real sleef_sin_c1 +ℝ (real sleef_sin_c2 +ℝ real sleef_sin_c3 * real s) * real s) * real s)) * real d)
+  kokkos_sleef_sin_poly_fma32_near d s sd sc fd fs fc3 fc2 fc1 fc0 bds bcs r1 r2 =
+      let es = given (Near-self (whole 1) s fs bds.1) in
+      let ed = given (Near-self sd d fd bds.0) in
+      let u1 = add_product binary32 (given (Near-self sc sleef_sin_c3 fc3 bcs.0)) es
+                   (given (Near-self sc sleef_sin_c2 fc2 bcs.1)) in
+      let u2 = add_product binary32 u1 es (given (Near-self sc sleef_sin_c1 fc1 bcs.2)) in
+      let u3 = add_product binary32 u2 es (given (Near-self sc sleef_sin_c0 fc0 bcs.3)) in
+      let su = mul binary32 es u3 in
+      let res = add_product binary32 su ed ed in
+      check res (linear (bds.0 & bds.1 & bcs.0 & bcs.1 & bcs.2 & bcs.3 & r1.0 & r1.1 & r2.0 & r2.1 & r2.2) (reify atom))
+
+  -- 2. Forward error of the Halley/Newton refinement step in `sleef_cbrt_poly_newton_fma32`:
+  --    resid = fma(y, x, -1.0), step = y - (two_thirds * y) * resid
+  pub kokkos_sleef_cbrt_newton_fma32_near :
+      (y x c_neg1 c_23 : Float) (sy sx : ℝ)
+      → IsFinite y → IsFinite x → IsFinite c_neg1 → IsFinite c_23
+      → (real y ≤± sy) × (real x ≤± sx) × (real c_neg1 ≤± whole 1) × (real c_23 ≤± whole 1)
+      → (whole 4 * tiny ≤ℝ sy * sx) × (whole 4 * tiny ≤ℝ sy) × (whole 4 * tiny ≤ℝ sy * (sy * sx +ℝ whole 1))
+      → (sy * sx +ℝ whole 1 ≤ℝ huge) × (whole 4 * (sy * (sy * sx +ℝ whole 1)) +ℝ sy ≤ℝ huge)
+      → Near (sy +ℝ sy * (sy * sx +ℝ whole 1))
+          (ulp binary32 * (whole 2 * sy +ℝ whole 5 * sy * (sy * sx +ℝ whole 1)))
+          (fsub binary32 y (fmul binary32 (fmul binary32 c_23 y) (mul_add binary32 y x c_neg1)))
+          (real y -ℝ (real c_23 * real y) * (real c_neg1 +ℝ real y * real x))
+  kokkos_sleef_cbrt_newton_fma32_near y x c_neg1 c_23 sy sx fy fx fn1 f23 bds r1 r2 =
+      let ey = given (Near-self sy y fy bds.0) in
+      let ex = given (Near-self sx x fx bds.1) in
+      let en1 = given (Near-self (whole 1) c_neg1 fn1 bds.2) in
+      let e23 = given (Near-self (whole 1) c_23 f23 bds.3) in
+      let resid = add_product binary32 ey ex en1 in
+      let ty = mul binary32 e23 ey in
+      let corr = mul binary32 ty resid in
+      let step = sub binary32 ey corr in
+      check step (linear (bds.0 & bds.1 & bds.2 & bds.3 & r1.0 & r1.1 & r1.2 & r2.0 & r2.1) (reify atom))
+
+  -- 3. Forward error of Estrin degree-7 polynomial `sleef_atan_poly_fma32 s t` on |s| <= 1, |t| <= 1:
+  pub kokkos_sleef_atan_poly_fma32_near :
+      (s t : Float) (sc : ℝ)
+      → IsFinite s → IsFinite t
+      → IsFinite sleef_atan_c7 → IsFinite sleef_atan_c6 → IsFinite sleef_atan_c5 → IsFinite sleef_atan_c4
+      → IsFinite sleef_atan_c3 → IsFinite sleef_atan_c2 → IsFinite sleef_atan_c1 → IsFinite sleef_atan_c0
+      → (real s ≤± whole 1) × (real t ≤± whole 1)
+      → (real sleef_atan_c7 ≤± sc) × (real sleef_atan_c6 ≤± sc)
+        × (real sleef_atan_c5 ≤± sc) × (real sleef_atan_c4 ≤± sc)
+        × (real sleef_atan_c3 ≤± sc) × (real sleef_atan_c2 ≤± sc)
+        × (real sleef_atan_c1 ≤± sc) × (real sleef_atan_c0 ≤± sc)
+      → (whole 4 * tiny ≤ℝ sc) × (whole 16 * sc +ℝ whole 2 ≤ℝ huge)
+      → Near (whole 1 +ℝ whole 8 * sc) (ulp binary32 * (whole 1 +ℝ whole 64 * sc))
+          (sleef_atan_poly_fma32 s t)
+          (real s +ℝ real s * (real t * (
+            (((real sleef_atan_c0 +ℝ real t * real sleef_atan_c1) +ℝ (real t * real t) * (real sleef_atan_c2 +ℝ real t * real sleef_atan_c3))
+             +ℝ ((real t * real t) * (real t * real t)) * ((real sleef_atan_c4 +ℝ real t * real sleef_atan_c5) +ℝ (real t * real t) * (real sleef_atan_c6 +ℝ real t * real sleef_atan_c7))))))
+  kokkos_sleef_atan_poly_fma32_near s t sc fs ft fc7 fc6 fc5 fc4 fc3 fc2 fc1 fc0 bst bcs rng =
+      let es = given (Near-self (whole 1) s fs bst.0) in
+      let et = given (Near-self (whole 1) t ft bst.1) in
+      let et2 = mul binary32 et et in
+      let et4 = mul binary32 et2 et2 in
+      let h1 = add_product binary32 et (given (Near-self sc sleef_atan_c7 fc7 bcs.0)) (given (Near-self sc sleef_atan_c6 fc6 bcs.1)) in
+      let h0 = add_product binary32 et (given (Near-self sc sleef_atan_c5 fc5 bcs.2)) (given (Near-self sc sleef_atan_c4 fc4 bcs.3)) in
+      let phi = add_product binary32 et2 h1 h0 in
+      let l1 = add_product binary32 et (given (Near-self sc sleef_atan_c3 fc3 bcs.4)) (given (Near-self sc sleef_atan_c2 fc2 bcs.5)) in
+      let l0 = add_product binary32 et (given (Near-self sc sleef_atan_c1 fc1 bcs.6)) (given (Near-self sc sleef_atan_c0 fc0 bcs.7)) in
+      let plo = add_product binary32 et2 l1 l0 in
+      let u = add_product binary32 et4 phi plo in
+      let tu = mul binary32 et u in
+      let res = add_product binary32 es tu es in
+      check res (linear (bst.0 & bst.1 & bcs.0 & bcs.1 & bcs.2 & bcs.3 & bcs.4 & bcs.5 & bcs.6 & bcs.7 & rng.0 & rng.1) (reify atom))
+
+-- ============================================================================
+-- 1. Binary64 Conjugate Complex Multiply Batch Loop Helpers & Goals
+-- ============================================================================
+
+kokkos_conj64_scalar_step :
+    (ar ai br bi or_old oi_old : List Float)
+    (ear eai ebr ebi r im : Float)
+    (i i_next n : ℕ)
+    → i < n → i_next ≡ i + 1
+    → length or_old ≡ n → length oi_old ≡ n
+    → ((k : ℕ) → k < i →
+        (clane_f64 or_old k, clane_f64 oi_old k)
+        ≡ conj_cmul_fma64 (lane_f64 ar k) (lane_f64 ai k) (lane_f64 br k) (lane_f64 bi k))
+    → get_elem? ar i ≡ some ear → get_elem? ai i ≡ some eai
+    → get_elem? br i ≡ some ebr → get_elem? bi i ≡ some ebi
+    → (canonicalize r, canonicalize im) ≡ conj_cmul_fma64 ear eai ebr ebi
+    → (i_next ≤ n)
+      × (length (set or_old i r) ≡ n)
+      × (length (set oi_old i im) ≡ n)
+      × ((k : ℕ) → k < i_next →
+          (clane_f64 (set or_old i r) k, clane_f64 (set oi_old i im) k)
+          ≡ conj_cmul_fma64 (lane_f64 ar k) (lane_f64 ai k) (lane_f64 br k) (lane_f64 bi k))
+kokkos_conj64_scalar_step ar ai br bi or_old oi_old ear eai ebr ebi r im i i_next n
+    h_lt h_next h_lor h_loi h_prev har hai hbr hbi hop =
+    ( omega
+    , length-set or_old i r ∙ h_lor
+    , length-set oi_old i im ∙ h_loi
+    , λ k h_k.
+        let split : (k < i) ⊎ (k ≡ i) = omega in
+        elim split [
+          | inl lt ↦
+              let hr = clane_f64_set_other or_old i k r omega in
+              let hi = clane_f64_set_other oi_old i k im omega in
+              let hp = h_prev k lt in
+              grind_qf only (hr, hi, hp)
+          | inr eq ↦
+              let hr = ap (clane_f64 (set or_old i r)) eq ∙ clane_f64_set_same or_old i r omega in
+              let hi = ap (clane_f64 (set oi_old i im)) eq ∙ clane_f64_set_same oi_old i im omega in
+              let lar = elem_lane_f64 ar i k ear eq har in
+              let lai = elem_lane_f64 ai i k eai eq hai in
+              let lbr = elem_lane_f64 br i k ebr eq hbr in
+              let lbi = elem_lane_f64 bi i k ebi eq hbi in
+              grind_qf only (hr, hi, lar, lai, lbr, lbi, hop)
+        ]
+    )
+
+kokkos_conj64_vec4_step :
+    (ar ai br bi or_old oi_old or_new oi_new lar lai lbr lbi vr vi : List Float)
+    (i i_next n : ℕ)
+    → i ≤ n → i + 4 ≤ n → i_next ≡ i + 4
+    → length or_old ≡ n → length oi_old ≡ n
+    → length or_new ≡ length or_old → length oi_new ≡ length oi_old
+    → ((k : ℕ) → k < i →
+        (clane_f64 or_old k, clane_f64 oi_old k)
+        ≡ conj_cmul_fma64 (lane_f64 ar k) (lane_f64 ai k) (lane_f64 br k) (lane_f64 bi k))
+    → ((l : ℕ) → l < 4 → lane_f64 lar l ≡ lane_f64 ar (i + l))
+    → ((l : ℕ) → l < 4 → lane_f64 lai l ≡ lane_f64 ai (i + l))
+    → ((l : ℕ) → l < 4 → lane_f64 lbr l ≡ lane_f64 br (i + l))
+    → ((l : ℕ) → l < 4 → lane_f64 lbi l ≡ lane_f64 bi (i + l))
+    → ((l : ℕ) → l < 4 →
+        (clane_f64 vr l, clane_f64 vi l)
+        ≡ conj_cmul_fma64 (lane_f64 lar l) (lane_f64 lai l) (lane_f64 lbr l) (lane_f64 lbi l))
+    → ((l : ℕ) → l < 4 → lane_f64 or_new (i + l) ≡ lane_f64 vr l)
+    → ((k : ℕ) → k < i → lane_f64 or_new k ≡ lane_f64 or_old k)
+    → ((l : ℕ) → l < 4 → lane_f64 oi_new (i + l) ≡ lane_f64 vi l)
+    → ((k : ℕ) → k < i → lane_f64 oi_new k ≡ lane_f64 oi_old k)
+    → (i_next ≤ n)
+      × (length or_new ≡ n)
+      × (length oi_new ≡ n)
+      × ((k : ℕ) → k < i_next →
+          (clane_f64 or_new k, clane_f64 oi_new k)
+          ≡ conj_cmul_fma64 (lane_f64 ar k) (lane_f64 ai k) (lane_f64 br k) (lane_f64 bi k))
+kokkos_conj64_vec4_step ar ai br bi or_old oi_old or_new oi_new lar lai lbr lbi vr vi i i_next n
+    h_le h_rem h_next h_lor h_loi h_lor' h_loi' h_prev
+    h_ar h_ai h_br h_bi h_op h_wr_r h_bef_r h_wr_i h_bef_i =
+    ( omega
+    , omega
+    , omega
+    , λ k h_lt.
+        let split : (k < i) ⊎ (i ≤ k) = omega in
+        elim split [
+          | inl lt ↦
+              let hr = ap canonicalize (h_bef_r k lt) in
+              let hi = ap canonicalize (h_bef_i k lt) in
+              let hp = h_prev k lt in
+              grind_qf only (hr, hi, hp)
+          | inr ge ↦
+              let l : ℕ = k - i in
+              let l_lt : l < 4 = omega in
+              let eq_k : i + l ≡ k = omega in
+              let hwr = ap canonicalize (h_wr_r l l_lt) in
+              let hwi = ap canonicalize (h_wr_i l l_lt) in
+              let hop = h_op l l_lt in
+              let har = h_ar l l_lt in
+              let hai = h_ai l l_lt in
+              let hbr = h_br l l_lt in
+              let hbi = h_bi l l_lt in
+              grind_qf only (eq_k, hwr, hwi, hop, har, hai, hbr, hbi)
+        ]
+    )
+
+pub conj_cmul_f64_batch_base-loop-i-preserved {𝓁} : needs.conj_cmul_f64_batch_base-loop-i-preserved-goal {𝓁}
+conj_cmul_f64_batch_base-loop-i-preserved known =
+    kokkos_conj64_scalar_step
+      known.args.ar.now known.args.ai.now known.args.br.now known.args.bi.now
+      known.loop-i.or known.loop-i.oi
+      known.element-ar.value known.element-ai.value known.element-br.value known.element-bi.value
+      known.conj_cmul_fma64-r.result.0 known.conj_cmul_fma64-r.result.1
+      known.loop-i.i known.i.result (length known.args.ar.now)
+      omega known.i.is
+      known.loop-i.invariant.1 known.loop-i.invariant.2 known.loop-i.invariant.3
+      known.element-ar.is known.element-ai.is known.element-br.is known.element-bi.is
+      known.conj_cmul_fma64-r.ensures.value
+
+pub conj_cmul_f64_batch_opt-vec4-preserved {𝓁} : needs.conj_cmul_f64_batch_opt-vec4-preserved-goal {𝓁}
+conj_cmul_f64_batch_opt-vec4-preserved known =
+    kokkos_conj64_vec4_step
+      known.args.ar.now known.args.ai.now known.args.br.now known.args.bi.now
+      known.vec4.or known.vec4.oi
+      known.borrow-store_f64x4.new known.borrow-store_f64x4-2.new
+      known.load_f64x4.result known.load_f64x4-2.result known.load_f64x4-3.result known.load_f64x4-4.result
+      known.conj_cmul_fma_f64x4-r.result.0 known.conj_cmul_fma_f64x4-r.result.1
+      known.vec4.i known.i.result (length known.args.ar.now)
+      known.vec4.invariant.0 omega known.i.is
+      known.vec4.invariant.1 known.vec4.invariant.2
+      known.store_f64x4.ensures.len known.store_f64x4-2.ensures.len
+      known.vec4.invariant.3
+      known.load_f64x4.ensures.value known.load_f64x4-2.ensures.value
+      known.load_f64x4-3.ensures.value known.load_f64x4-4.ensures.value
+      known.conj_cmul_fma_f64x4-r.ensures.value
+      known.store_f64x4.ensures.inside known.store_f64x4.ensures.before
+      known.store_f64x4-2.ensures.inside known.store_f64x4-2.ensures.before
+
+pub conj_cmul_f64_batch_opt-tail-preserved {𝓁} : needs.conj_cmul_f64_batch_opt-tail-preserved-goal {𝓁}
+conj_cmul_f64_batch_opt-tail-preserved known =
+    kokkos_conj64_scalar_step
+      known.args.ar.now known.args.ai.now known.args.br.now known.args.bi.now
+      known.tail.or known.tail.oi
+      known.element-ar.value known.element-ai.value known.element-br.value known.element-bi.value
+      known.conj_cmul_fma64-r.result.0 known.conj_cmul_fma64-r.result.1
+      known.tail.it known.it.result (length known.args.ar.now)
+      omega known.it.is
+      known.tail.invariant.1 known.tail.invariant.2 known.tail.invariant.3
+      known.element-ar.is known.element-ai.is known.element-br.is known.element-bi.is
+      known.conj_cmul_fma64-r.ensures.value
+
+pub conj_cmul_f64_batch_floor-vec8-preserved {𝓁} : needs.conj_cmul_f64_batch_floor-vec8-preserved-goal {𝓁}
+conj_cmul_f64_batch_floor-vec8-preserved known =
+    let mid =
+      kokkos_conj64_vec4_step
+        known.args.ar.now known.args.ai.now known.args.br.now known.args.bi.now
+        known.vec8.or known.vec8.oi
+        known.borrow-store_f64x4.new known.borrow-store_f64x4-2.new
+        known.load_f64x4.result known.load_f64x4-2.result known.load_f64x4-3.result known.load_f64x4-4.result
+        known.conj_cmul_fma_f64x4-r0.result.0 known.conj_cmul_fma_f64x4-r0.result.1
+        known.vec8.i (known.vec8.i + 4) (length known.args.ar.now)
+        known.vec8.invariant.0 omega refl
+        known.vec8.invariant.1 known.vec8.invariant.2
+        known.store_f64x4.ensures.len known.store_f64x4-2.ensures.len
+        known.vec8.invariant.3
+        known.load_f64x4.ensures.value known.load_f64x4-2.ensures.value
+        known.load_f64x4-3.ensures.value known.load_f64x4-4.ensures.value
+        known.conj_cmul_fma_f64x4-r0.ensures.value
+        known.store_f64x4.ensures.inside known.store_f64x4.ensures.before
+        known.store_f64x4-2.ensures.inside known.store_f64x4-2.ensures.before in
+    kokkos_conj64_vec4_step
+      known.args.ar.now known.args.ai.now known.args.br.now known.args.bi.now
+      known.borrow-store_f64x4.new known.borrow-store_f64x4-2.new
+      known.borrow-store_f64x4-3.new known.borrow-store_f64x4-4.new
+      known.load_f64x4-5.result known.load_f64x4-6.result known.load_f64x4-7.result known.load_f64x4-8.result
+      known.conj_cmul_fma_f64x4-r1.result.0 known.conj_cmul_fma_f64x4-r1.result.1
+      (known.vec8.i + 4) known.i.result (length known.args.ar.now)
+      mid.0 omega omega
+      mid.1 mid.2
+      known.store_f64x4-3.ensures.len known.store_f64x4-4.ensures.len
+      mid.3
+      known.load_f64x4-5.ensures.value known.load_f64x4-6.ensures.value
+      known.load_f64x4-7.ensures.value known.load_f64x4-8.ensures.value
+      known.conj_cmul_fma_f64x4-r1.ensures.value
+      known.store_f64x4-3.ensures.inside known.store_f64x4-3.ensures.before
+      known.store_f64x4-4.ensures.inside known.store_f64x4-4.ensures.before
+
+pub conj_cmul_f64_batch_floor-vec4-preserved {𝓁} : needs.conj_cmul_f64_batch_floor-vec4-preserved-goal {𝓁}
+conj_cmul_f64_batch_floor-vec4-preserved known =
+    kokkos_conj64_vec4_step
+      known.args.ar.now known.args.ai.now known.args.br.now known.args.bi.now
+      known.vec4.or known.vec4.oi
+      known.borrow-store_f64x4-5.new known.borrow-store_f64x4-6.new
+      known.load_f64x4-9.result known.load_f64x4-10.result known.load_f64x4-11.result known.load_f64x4-12.result
+      known.conj_cmul_fma_f64x4-r0-2.result.0 known.conj_cmul_fma_f64x4-r0-2.result.1
+      known.vec4.i4 known.i4.result (length known.args.ar.now)
+      known.vec4.invariant.0 omega known.i4.is
+      known.vec4.invariant.1 known.vec4.invariant.2
+      known.store_f64x4-5.ensures.len known.store_f64x4-6.ensures.len
+      known.vec4.invariant.3
+      known.load_f64x4-9.ensures.value known.load_f64x4-10.ensures.value
+      known.load_f64x4-11.ensures.value known.load_f64x4-12.ensures.value
+      known.conj_cmul_fma_f64x4-r0-2.ensures.value
+      known.store_f64x4-5.ensures.inside known.store_f64x4-5.ensures.before
+      known.store_f64x4-6.ensures.inside known.store_f64x4-6.ensures.before
+
+pub conj_cmul_f64_batch_floor-tail-preserved {𝓁} : needs.conj_cmul_f64_batch_floor-tail-preserved-goal {𝓁}
+conj_cmul_f64_batch_floor-tail-preserved known =
+    kokkos_conj64_scalar_step
+      known.args.ar.now known.args.ai.now known.args.br.now known.args.bi.now
+      known.tail.or known.tail.oi
+      known.element-ar.value known.element-ai.value known.element-br.value known.element-bi.value
+      known.conj_cmul_fma64-r.result.0 known.conj_cmul_fma64-r.result.1
+      known.tail.it known.it.result (length known.args.ar.now)
+      omega known.it.is
+      known.tail.invariant.1 known.tail.invariant.2 known.tail.invariant.3
+      known.element-ar.is known.element-ai.is known.element-br.is known.element-bi.is
+      known.conj_cmul_fma64-r.ensures.value
+
+-- ============================================================================
+-- 2. IEEE-754 AbsMax SIMD Lane Helpers & Monoid Proofs
+-- ============================================================================
+
+pub amax_f32x8-returns {𝓁} : needs.amax_f32x8-returns-goal {𝓁}
+amax_f32x8-returns known l lt =
+    let hmlen : length (Rattle.core.specs.Numbers.Simd.bools known.simd_lt.result) ≡ 8 =
+        ap length known.simd_lt.ensures.value ∙ (grind lengths) in
+    let hsel = simd_select known.simd_lt.result known.args.b known.args.a known.select.result l
+        known.select.ensures.value omega omega omega in
+    let hcmp = simd_lt known.args.a known.args.b known.simd_lt.result l
+        known.simd_lt.ensures.value omega omega in
+    hsel ∙ ap (λ c. cond c (lane_f32 known.args.b l) (lane_f32 known.args.a l)) hcmp
+
+pub amax_f64x4-returns {𝓁} : needs.amax_f64x4-returns-goal {𝓁}
+amax_f64x4-returns known l lt =
+    let hmlen : length (Rattle.core.specs.Numbers.Simd.bools known.simd_lt.result) ≡ 4 =
+        ap length known.simd_lt.ensures.value ∙ (grind lengths) in
+    let hsel = simd_select64 known.simd_lt.result known.args.b known.args.a known.select.result l
+        known.select.ensures.value omega omega omega in
+    let hcmp = simd_lt64 known.args.a known.args.b known.simd_lt.result l
+        known.simd_lt.ensures.value omega omega in
+    hsel ∙ ap (λ c. cond c (lane_f64 known.args.b l) (lane_f64 known.args.a l)) hcmp
+
+pub absmax_step_f32x8-returns {𝓁} : needs.absmax_step_f32x8-returns-goal {𝓁}
+absmax_step_f32x8-returns known l lt =
+    let hmax = known.amax_f32x8.ensures.value l lt in
+    let habs = simd_abs known.args.x known.abs.result l known.abs.ensures.value omega in
+    hmax ∙ ap (aabb_max_spec (lane_f32 known.args.acc l)) habs
+
+pub absmax_step_f64x4-returns {𝓁} : needs.absmax_step_f64x4-returns-goal {𝓁}
+absmax_step_f64x4-returns known l lt =
+    let hmax = known.amax_f64x4.ensures.value l lt in
+    let habs = simd_abs64 known.args.x known.abs.result l known.abs.ensures.value omega in
+    hmax ∙ ap (aabb_max_spec (lane_f64 known.args.acc l)) habs
+
+-- Algebraic monoid combinators built directly on `dsp_core::FloatMinMax`.
+
+fn_amax_comm : (a b : Float) → is_nonneg_float a → is_nonneg_float b
+    → float_nonneg_eq (aabb_max_spec a b) (aabb_max_spec b a)
+fn_amax_comm a b ha hb = (amax_nonneg a b ha hb, amax_nonneg b a hb ha, eq_amax_comm a b ha hb)
+
+fn_amax_assoc : (a b c : Float) → is_nonneg_float a → is_nonneg_float b → is_nonneg_float c
+    → float_nonneg_eq (aabb_max_spec (aabb_max_spec a b) c) (aabb_max_spec a (aabb_max_spec b c))
+fn_amax_assoc a b c ha hb hc =
+    ( amax_nonneg _ _ (amax_nonneg a b ha hb) hc
+    , amax_nonneg a _ ha (amax_nonneg b c hb hc)
+    , eq_amax_assoc a b c ha hb hc )
+
+fn_amax_interchange : (a b c d : Float)
+    → is_nonneg_float a → is_nonneg_float b → is_nonneg_float c → is_nonneg_float d
+    → float_nonneg_eq
+        (aabb_max_spec (aabb_max_spec a b) (aabb_max_spec c d))
+        (aabb_max_spec (aabb_max_spec a c) (aabb_max_spec b d))
+fn_amax_interchange a b c d ha hb hc hd =
+    let hcd = amax_nonneg c d hc hd in
+    let hbc = amax_nonneg b c hb hc in
+    let hcb = amax_nonneg c b hc hb in
+    let hbd = amax_nonneg b d hb hd in
+    let s1 = fn_amax_assoc a b (aabb_max_spec c d) ha hb hcd in
+    let s2 = eq_amax_congr a a (aabb_max_spec b (aabb_max_spec c d)) (aabb_max_spec (aabb_max_spec b c) d)
+        (float_nonneg_eq_refl a ha) (float_nonneg_eq_sym _ _ (fn_amax_assoc b c d hb hc hd)) in
+    let s3 = eq_amax_congr a a (aabb_max_spec (aabb_max_spec b c) d) (aabb_max_spec (aabb_max_spec c b) d)
+        (float_nonneg_eq_refl a ha)
+        (eq_amax_congr (aabb_max_spec b c) (aabb_max_spec c b) d d (fn_amax_comm b c hb hc) (float_nonneg_eq_refl d hd)) in
+    let s4 = eq_amax_congr a a (aabb_max_spec (aabb_max_spec c b) d) (aabb_max_spec c (aabb_max_spec b d))
+        (float_nonneg_eq_refl a ha) (fn_amax_assoc c b d hc hb hd) in
+    let s5 = float_nonneg_eq_sym _ _ (fn_amax_assoc a c (aabb_max_spec b d) ha hc hbd) in
+    float_nonneg_eq_trans _ _ _ s1
+      (float_nonneg_eq_trans _ _ _ s2
+        (float_nonneg_eq_trans _ _ _ s3
+          (float_nonneg_eq_trans _ _ _ s4 s5)))
+
+fn_amax_step_l : (a b x : Float) → is_nonneg_float a → is_nonneg_float b
+    → float_nonneg_eq (aabb_max_spec (absmax_step a x) b) (absmax_step (aabb_max_spec a b) x)
+fn_amax_step_l a b x ha hb = float_nonneg_eq_sym _ _ (eq_absmax_step_swap a b x ha hb)
+
+fn_amax_step_r : (a b y : Float) → is_nonneg_float a → is_nonneg_float b
+    → float_nonneg_eq (aabb_max_spec a (absmax_step b y)) (absmax_step (aabb_max_spec a b) y)
+fn_amax_step_r a b y ha hb =
+    let hby = absmax_step_nonneg b y hb in
+    let s1 = fn_amax_comm a (absmax_step b y) ha hby in
+    let s2 = fn_amax_step_l b a y hb ha in
+    let s3 = eq_absmax_step_congr (aabb_max_spec b a) (aabb_max_spec a b) y (fn_amax_comm b a hb ha) in
+    float_nonneg_eq_trans _ _ _ s1 (float_nonneg_eq_trans _ _ _ s2 s3)
+
+fn_amax_step_pair : (a b x y : Float) → is_nonneg_float a → is_nonneg_float b
+    → float_nonneg_eq
+        (aabb_max_spec (absmax_step a x) (absmax_step b y))
+        (absmax_step (absmax_step (aabb_max_spec a b) x) y)
+fn_amax_step_pair a b x y ha hb =
+    let hax = absmax_step_nonneg a x ha in
+    let s1 = fn_amax_step_r (absmax_step a x) b y hax hb in
+    let s2 = eq_absmax_step_congr (aabb_max_spec (absmax_step a x) b) (absmax_step (aabb_max_spec a b) x) y
+        (fn_amax_step_l a b x ha hb) in
+    float_nonneg_eq_trans _ _ _ s1 s2
+
+-- Pull 4 sequential steps through `hmax4`:
+hmax4_nonneg : (v : List Float)
+    → ((l : ℕ) → l < 4 → is_nonneg_float (lane_f64 v l))
+    → is_nonneg_float (hmax4 v)
+hmax4_nonneg v hv =
+    amax_nonneg _ _ (amax_nonneg _ _ (hv 0 omega) (hv 1 omega))
+                    (amax_nonneg _ _ (hv 2 omega) (hv 3 omega))
+
+hmax8_nonneg : (v : List Float)
+    → ((l : ℕ) → l < 8 → is_nonneg_float (lane_f32 v l))
+    → is_nonneg_float (hmax8 v)
+hmax8_nonneg v hv =
+    amax_nonneg _ _
+      (amax_nonneg _ _ (amax_nonneg _ _ (hv 0 omega) (hv 1 omega))
+                       (amax_nonneg _ _ (hv 2 omega) (hv 3 omega)))
+      (amax_nonneg _ _ (amax_nonneg _ _ (hv 4 omega) (hv 5 omega))
+                       (amax_nonneg _ _ (hv 6 omega) (hv 7 omega)))
+
+hmax4_amax_dist : (u v w : List Float)
+    → ((l : ℕ) → l < 4 → is_nonneg_float (lane_f64 u l))
+    → ((l : ℕ) → l < 4 → is_nonneg_float (lane_f64 v l))
+    → ((l : ℕ) → l < 4 → lane_f64 w l ≡ aabb_max_spec (lane_f64 u l) (lane_f64 v l))
+    → float_nonneg_eq (hmax4 w) (aabb_max_spec (hmax4 u) (hmax4 v))
+hmax4_amax_dist u v w hu hv hw =
+    let rw : hmax4 w ≡ aabb_max_spec
+        (aabb_max_spec (aabb_max_spec (lane_f64 u 0) (lane_f64 v 0))
+                       (aabb_max_spec (lane_f64 u 1) (lane_f64 v 1)))
+        (aabb_max_spec (aabb_max_spec (lane_f64 u 2) (lane_f64 v 2))
+                       (aabb_max_spec (lane_f64 u 3) (lane_f64 v 3))) =
+        grind_qf only (hw 0 omega, hw 1 omega, hw 2 omega, hw 3 omega) in
+    let p01 = fn_amax_interchange (lane_f64 u 0) (lane_f64 v 0) (lane_f64 u 1) (lane_f64 v 1)
+        (hu 0 omega) (hv 0 omega) (hu 1 omega) (hv 1 omega) in
+    let p23 = fn_amax_interchange (lane_f64 u 2) (lane_f64 v 2) (lane_f64 u 3) (lane_f64 v 3)
+        (hu 2 omega) (hv 2 omega) (hu 3 omega) (hv 3 omega) in
+    let c1 = eq_amax_congr _ _ _ _ p01 p23 in
+    let c2 = fn_amax_interchange
+        (aabb_max_spec (lane_f64 u 0) (lane_f64 u 1)) (aabb_max_spec (lane_f64 v 0) (lane_f64 v 1))
+        (aabb_max_spec (lane_f64 u 2) (lane_f64 u 3)) (aabb_max_spec (lane_f64 v 2) (lane_f64 v 3))
+        (amax_nonneg _ _ (hu 0 omega) (hu 1 omega)) (amax_nonneg _ _ (hv 0 omega) (hv 1 omega))
+        (amax_nonneg _ _ (hu 2 omega) (hu 3 omega)) (amax_nonneg _ _ (hv 2 omega) (hv 3 omega)) in
+    subst (λ x. float_nonneg_eq x (aabb_max_spec (hmax4 u) (hmax4 v))) (sym rw)
+      (float_nonneg_eq_trans _ _ _ c1 c2)
+
+hmax8_amax_dist : (u v w : List Float)
+    → ((l : ℕ) → l < 8 → is_nonneg_float (lane_f32 u l))
+    → ((l : ℕ) → l < 8 → is_nonneg_float (lane_f32 v l))
+    → ((l : ℕ) → l < 8 → lane_f32 w l ≡ aabb_max_spec (lane_f32 u l) (lane_f32 v l))
+    → float_nonneg_eq (hmax8 w) (aabb_max_spec (hmax8 u) (hmax8 v))
+hmax8_amax_dist u v w hu hv hw =
+    let rw : hmax8 w ≡ aabb_max_spec
+        (aabb_max_spec
+          (aabb_max_spec (aabb_max_spec (lane_f32 u 0) (lane_f32 v 0))
+                         (aabb_max_spec (lane_f32 u 1) (lane_f32 v 1)))
+          (aabb_max_spec (aabb_max_spec (lane_f32 u 2) (lane_f32 v 2))
+                         (aabb_max_spec (lane_f32 u 3) (lane_f32 v 3))))
+        (aabb_max_spec
+          (aabb_max_spec (aabb_max_spec (lane_f32 u 4) (lane_f32 v 4))
+                         (aabb_max_spec (lane_f32 u 5) (lane_f32 v 5)))
+          (aabb_max_spec (aabb_max_spec (lane_f32 u 6) (lane_f32 v 6))
+                         (aabb_max_spec (lane_f32 u 7) (lane_f32 v 7)))) =
+        grind_qf only (hw 0 omega, hw 1 omega, hw 2 omega, hw 3 omega, hw 4 omega, hw 5 omega, hw 6 omega, hw 7 omega) in
+    let p01 = fn_amax_interchange (lane_f32 u 0) (lane_f32 v 0) (lane_f32 u 1) (lane_f32 v 1)
+        (hu 0 omega) (hv 0 omega) (hu 1 omega) (hv 1 omega) in
+    let p23 = fn_amax_interchange (lane_f32 u 2) (lane_f32 v 2) (lane_f32 u 3) (lane_f32 v 3)
+        (hu 2 omega) (hv 2 omega) (hu 3 omega) (hv 3 omega) in
+    let p45 = fn_amax_interchange (lane_f32 u 4) (lane_f32 v 4) (lane_f32 u 5) (lane_f32 v 5)
+        (hu 4 omega) (hv 4 omega) (hu 5 omega) (hv 5 omega) in
+    let p67 = fn_amax_interchange (lane_f32 u 6) (lane_f32 v 6) (lane_f32 u 7) (lane_f32 v 7)
+        (hu 6 omega) (hv 6 omega) (hu 7 omega) (hv 7 omega) in
+    let lo = float_nonneg_eq_trans _ _ _ (eq_amax_congr _ _ _ _ p01 p23)
+        (fn_amax_interchange
+          (aabb_max_spec (lane_f32 u 0) (lane_f32 u 1)) (aabb_max_spec (lane_f32 v 0) (lane_f32 v 1))
+          (aabb_max_spec (lane_f32 u 2) (lane_f32 u 3)) (aabb_max_spec (lane_f32 v 2) (lane_f32 v 3))
+          (amax_nonneg _ _ (hu 0 omega) (hu 1 omega)) (amax_nonneg _ _ (hv 0 omega) (hv 1 omega))
+          (amax_nonneg _ _ (hu 2 omega) (hu 3 omega)) (amax_nonneg _ _ (hv 2 omega) (hv 3 omega))) in
+    let hi = float_nonneg_eq_trans _ _ _ (eq_amax_congr _ _ _ _ p45 p67)
+        (fn_amax_interchange
+          (aabb_max_spec (lane_f32 u 4) (lane_f32 u 5)) (aabb_max_spec (lane_f32 v 4) (lane_f32 v 5))
+          (aabb_max_spec (lane_f32 u 6) (lane_f32 u 7)) (aabb_max_spec (lane_f32 v 6) (lane_f32 v 7))
+          (amax_nonneg _ _ (hu 4 omega) (hu 5 omega)) (amax_nonneg _ _ (hv 4 omega) (hv 5 omega))
+          (amax_nonneg _ _ (hu 6 omega) (hu 7 omega)) (amax_nonneg _ _ (hv 6 omega) (hv 7 omega))) in
+    let hulo = amax_nonneg _ _ (amax_nonneg _ _ (hu 0 omega) (hu 1 omega)) (amax_nonneg _ _ (hu 2 omega) (hu 3 omega)) in
+    let hvlo = amax_nonneg _ _ (amax_nonneg _ _ (hv 0 omega) (hv 1 omega)) (amax_nonneg _ _ (hv 2 omega) (hv 3 omega)) in
+    let huhi = amax_nonneg _ _ (amax_nonneg _ _ (hu 4 omega) (hu 5 omega)) (amax_nonneg _ _ (hu 6 omega) (hu 7 omega)) in
+    let hvhi = amax_nonneg _ _ (amax_nonneg _ _ (hv 4 omega) (hv 5 omega)) (amax_nonneg _ _ (hv 6 omega) (hv 7 omega)) in
+    let top = float_nonneg_eq_trans _ _ _ (eq_amax_congr _ _ _ _ lo hi)
+        (fn_amax_interchange _ _ _ _ hulo hvlo huhi hvhi) in
+    subst (λ x. float_nonneg_eq x (aabb_max_spec (hmax8 u) (hmax8 v))) (sym rw) top
+
+-- Pull 4 steps through a 4-lane vector (`hmax4`).
+hmax4_step_pull : (v v' : List Float) (x0 x1 x2 x3 : Float)
+    → ((l : ℕ) → l < 4 → is_nonneg_float (lane_f64 v l))
+    → lane_f64 v' 0 ≡ absmax_step (lane_f64 v 0) x0
+    → lane_f64 v' 1 ≡ absmax_step (lane_f64 v 1) x1
+    → lane_f64 v' 2 ≡ absmax_step (lane_f64 v 2) x2
+    → lane_f64 v' 3 ≡ absmax_step (lane_f64 v 3) x3
+    → float_nonneg_eq (hmax4 v')
+        (absmax_step (absmax_step (absmax_step (absmax_step (hmax4 v) x0) x1) x2) x3)
+hmax4_step_pull v v' x0 x1 x2 x3 hv e0 e1 e2 e3 =
+    let a01 = aabb_max_spec (lane_f64 v 0) (lane_f64 v 1) in
+    let a23 = aabb_max_spec (lane_f64 v 2) (lane_f64 v 3) in
+    let ha01 = amax_nonneg _ _ (hv 0 omega) (hv 1 omega) in
+    let ha23 = amax_nonneg _ _ (hv 2 omega) (hv 3 omega) in
+    let p01 = fn_amax_step_pair (lane_f64 v 0) (lane_f64 v 1) x0 x1 (hv 0 omega) (hv 1 omega) in
+    let p23 = fn_amax_step_pair (lane_f64 v 2) (lane_f64 v 3) x2 x3 (hv 2 omega) (hv 3 omega) in
+    let rw : hmax4 v' ≡ aabb_max_spec
+        (aabb_max_spec (absmax_step (lane_f64 v 0) x0) (absmax_step (lane_f64 v 1) x1))
+        (aabb_max_spec (absmax_step (lane_f64 v 2) x2) (absmax_step (lane_f64 v 3) x3)) =
+        grind_qf only (e0, e1, e2, e3) in
+    let s1 = eq_amax_congr _ _ _ _ p01 p23 in
+    let ha01_x0 = absmax_step_nonneg a01 x0 ha01 in
+    let ha01_x01 = absmax_step_nonneg _ x1 ha01_x0 in
+    let ha23_x2 = absmax_step_nonneg a23 x2 ha23 in
+    let s2 = fn_amax_step_r (absmax_step (absmax_step a01 x0) x1) (absmax_step a23 x2) x3 ha01_x01 ha23_x2 in
+    let s3 = eq_absmax_step_congr _ _ x3 (fn_amax_step_r (absmax_step (absmax_step a01 x0) x1) a23 x2 ha01_x01 ha23) in
+    let s4 = eq_absmax_step_congr _ _ x3 (eq_absmax_step_congr _ _ x2 (fn_amax_step_l (absmax_step a01 x0) a23 x1 ha01_x0 ha23)) in
+    let s5 = eq_absmax_step_congr _ _ x3 (eq_absmax_step_congr _ _ x2 (eq_absmax_step_congr _ _ x1 (fn_amax_step_l a01 a23 x0 ha01 ha23))) in
+    let res = float_nonneg_eq_trans _ _ _ s1
+        (float_nonneg_eq_trans _ _ _ s2
+          (float_nonneg_eq_trans _ _ _ s3
+            (float_nonneg_eq_trans _ _ _ s4 s5))) in
+    subst (λ z. float_nonneg_eq z (absmax_step (absmax_step (absmax_step (absmax_step (hmax4 v) x0) x1) x2) x3)) (sym rw) res
+
+-- Pull 4 steps on the left/right of `aabb_max_spec`.
+pull4_l : (a b x0 x1 x2 x3 : Float) → is_nonneg_float a → is_nonneg_float b
+    → float_nonneg_eq
+        (aabb_max_spec (absmax_step (absmax_step (absmax_step (absmax_step a x0) x1) x2) x3) b)
+        (absmax_step (absmax_step (absmax_step (absmax_step (aabb_max_spec a b) x0) x1) x2) x3)
+pull4_l a b x0 x1 x2 x3 ha hb =
+    let h1 = absmax_step_nonneg a x0 ha in
+    let h2 = absmax_step_nonneg _ x1 h1 in
+    let h3 = absmax_step_nonneg _ x2 h2 in
+    let s3 = fn_amax_step_l _ b x3 h3 hb in
+    let s2 = eq_absmax_step_congr _ _ x3 (fn_amax_step_l _ b x2 h2 hb) in
+    let s1 = eq_absmax_step_congr _ _ x3 (eq_absmax_step_congr _ _ x2 (fn_amax_step_l _ b x1 h1 hb)) in
+    let s0 = eq_absmax_step_congr _ _ x3 (eq_absmax_step_congr _ _ x2 (eq_absmax_step_congr _ _ x1 (fn_amax_step_l a b x0 ha hb))) in
+    float_nonneg_eq_trans _ _ _ s3 (float_nonneg_eq_trans _ _ _ s2 (float_nonneg_eq_trans _ _ _ s1 s0))
+
+pull4_r : (a b x0 x1 x2 x3 : Float) → is_nonneg_float a → is_nonneg_float b
+    → float_nonneg_eq
+        (aabb_max_spec a (absmax_step (absmax_step (absmax_step (absmax_step b x0) x1) x2) x3))
+        (absmax_step (absmax_step (absmax_step (absmax_step (aabb_max_spec a b) x0) x1) x2) x3)
+pull4_r a b x0 x1 x2 x3 ha hb =
+    let h1 = absmax_step_nonneg b x0 hb in
+    let h2 = absmax_step_nonneg _ x1 h1 in
+    let h3 = absmax_step_nonneg _ x2 h2 in
+    let s3 = fn_amax_step_r a _ x3 ha h3 in
+    let s2 = eq_absmax_step_congr _ _ x3 (fn_amax_step_r a _ x2 ha h2) in
+    let s1 = eq_absmax_step_congr _ _ x3 (eq_absmax_step_congr _ _ x2 (fn_amax_step_r a _ x1 ha h1)) in
+    let s0 = eq_absmax_step_congr _ _ x3 (eq_absmax_step_congr _ _ x2 (eq_absmax_step_congr _ _ x1 (fn_amax_step_r a b x0 ha hb))) in
+    float_nonneg_eq_trans _ _ _ s3 (float_nonneg_eq_trans _ _ _ s2 (float_nonneg_eq_trans _ _ _ s1 s0))
+
+-- Pull 8 steps through an 8-lane vector (`hmax8`).
+hmax8_step_pull : (v v' : List Float) (x0 x1 x2 x3 x4 x5 x6 x7 : Float)
+    → ((l : ℕ) → l < 8 → is_nonneg_float (lane_f32 v l))
+    → lane_f32 v' 0 ≡ absmax_step (lane_f32 v 0) x0
+    → lane_f32 v' 1 ≡ absmax_step (lane_f32 v 1) x1
+    → lane_f32 v' 2 ≡ absmax_step (lane_f32 v 2) x2
+    → lane_f32 v' 3 ≡ absmax_step (lane_f32 v 3) x3
+    → lane_f32 v' 4 ≡ absmax_step (lane_f32 v 4) x4
+    → lane_f32 v' 5 ≡ absmax_step (lane_f32 v 5) x5
+    → lane_f32 v' 6 ≡ absmax_step (lane_f32 v 6) x6
+    → lane_f32 v' 7 ≡ absmax_step (lane_f32 v 7) x7
+    → float_nonneg_eq (hmax8 v')
+        (absmax_step (absmax_step (absmax_step (absmax_step
+          (absmax_step (absmax_step (absmax_step (absmax_step (hmax8 v) x0) x1) x2) x3)
+          x4) x5) x6) x7)
+hmax8_step_pull v v' x0 x1 x2 x3 x4 x5 x6 x7 hv e0 e1 e2 e3 e4 e5 e6 e7 =
+    let vlo = aabb_max_spec (aabb_max_spec (lane_f32 v 0) (lane_f32 v 1))
+                            (aabb_max_spec (lane_f32 v 2) (lane_f32 v 3)) in
+    let vhi = aabb_max_spec (aabb_max_spec (lane_f32 v 4) (lane_f32 v 5))
+                            (aabb_max_spec (lane_f32 v 6) (lane_f32 v 7)) in
+    let hvlo = amax_nonneg _ _ (amax_nonneg _ _ (hv 0 omega) (hv 1 omega)) (amax_nonneg _ _ (hv 2 omega) (hv 3 omega)) in
+    let hvhi = amax_nonneg _ _ (amax_nonneg _ _ (hv 4 omega) (hv 5 omega)) (amax_nonneg _ _ (hv 6 omega) (hv 7 omega)) in
+    let p01 = fn_amax_step_pair (lane_f32 v 0) (lane_f32 v 1) x0 x1 (hv 0 omega) (hv 1 omega) in
+    let p23 = fn_amax_step_pair (lane_f32 v 2) (lane_f32 v 3) x2 x3 (hv 2 omega) (hv 3 omega) in
+    let p45 = fn_amax_step_pair (lane_f32 v 4) (lane_f32 v 5) x4 x5 (hv 4 omega) (hv 5 omega) in
+    let p67 = fn_amax_step_pair (lane_f32 v 6) (lane_f32 v 7) x6 x7 (hv 6 omega) (hv 7 omega) in
+    let plo : float_nonneg_eq
+        (aabb_max_spec (aabb_max_spec (absmax_step (lane_f32 v 0) x0) (absmax_step (lane_f32 v 1) x1))
+                       (aabb_max_spec (absmax_step (lane_f32 v 2) x2) (absmax_step (lane_f32 v 3) x3)))
+        (absmax_step (absmax_step (absmax_step (absmax_step vlo x0) x1) x2) x3) =
+        let a01 = aabb_max_spec (lane_f32 v 0) (lane_f32 v 1) in
+        let a23 = aabb_max_spec (lane_f32 v 2) (lane_f32 v 3) in
+        let ha01 = amax_nonneg _ _ (hv 0 omega) (hv 1 omega) in
+        let ha23 = amax_nonneg _ _ (hv 2 omega) (hv 3 omega) in
+        let ha01_0 = absmax_step_nonneg a01 x0 ha01 in
+        let ha01_01 = absmax_step_nonneg _ x1 ha01_0 in
+        let ha23_2 = absmax_step_nonneg a23 x2 ha23 in
+        float_nonneg_eq_trans _ _ _ (eq_amax_congr _ _ _ _ p01 p23)
+          (float_nonneg_eq_trans _ _ _ (fn_amax_step_r _ _ x3 ha01_01 ha23_2)
+            (float_nonneg_eq_trans _ _ _ (eq_absmax_step_congr _ _ x3 (fn_amax_step_r _ _ x2 ha01_01 ha23))
+              (float_nonneg_eq_trans _ _ _ (eq_absmax_step_congr _ _ x3 (eq_absmax_step_congr _ _ x2 (fn_amax_step_l _ _ x1 ha01_0 ha23)))
+                (eq_absmax_step_congr _ _ x3 (eq_absmax_step_congr _ _ x2 (eq_absmax_step_congr _ _ x1 (fn_amax_step_l _ _ x0 ha01 ha23))))))) in
+    let phi : float_nonneg_eq
+        (aabb_max_spec (aabb_max_spec (absmax_step (lane_f32 v 4) x4) (absmax_step (lane_f32 v 5) x5))
+                       (aabb_max_spec (absmax_step (lane_f32 v 6) x6) (absmax_step (lane_f32 v 7) x7)))
+        (absmax_step (absmax_step (absmax_step (absmax_step vhi x4) x5) x6) x7) =
+        let a45 = aabb_max_spec (lane_f32 v 4) (lane_f32 v 5) in
+        let a67 = aabb_max_spec (lane_f32 v 6) (lane_f32 v 7) in
+        let ha45 = amax_nonneg _ _ (hv 4 omega) (hv 5 omega) in
+        let ha67 = amax_nonneg _ _ (hv 6 omega) (hv 7 omega) in
+        let ha45_4 = absmax_step_nonneg a45 x4 ha45 in
+        let ha45_45 = absmax_step_nonneg _ x5 ha45_4 in
+        let ha67_6 = absmax_step_nonneg a67 x6 ha67 in
+        float_nonneg_eq_trans _ _ _ (eq_amax_congr _ _ _ _ p45 p67)
+          (float_nonneg_eq_trans _ _ _ (fn_amax_step_r _ _ x7 ha45_45 ha67_6)
+            (float_nonneg_eq_trans _ _ _ (eq_absmax_step_congr _ _ x7 (fn_amax_step_r _ _ x6 ha45_45 ha67))
+              (float_nonneg_eq_trans _ _ _ (eq_absmax_step_congr _ _ x7 (eq_absmax_step_congr _ _ x6 (fn_amax_step_l _ _ x5 ha45_4 ha67)))
+                (eq_absmax_step_congr _ _ x7 (eq_absmax_step_congr _ _ x6 (eq_absmax_step_congr _ _ x5 (fn_amax_step_l _ _ x4 ha45 ha67))))))) in
+    let hvlo4 = absmax_step_nonneg _ x3 (absmax_step_nonneg _ x2 (absmax_step_nonneg _ x1 (absmax_step_nonneg vlo x0 hvlo))) in
+    let comb1 = eq_amax_congr _ _ _ _ plo phi in
+    let comb2 = pull4_r _ vhi x4 x5 x6 x7 hvlo4 hvhi in
+    let comb3 = eq_absmax_step_congr _ _ x7 (eq_absmax_step_congr _ _ x6 (eq_absmax_step_congr _ _ x5 (eq_absmax_step_congr _ _ x4
+        (pull4_l vlo vhi x0 x1 x2 x3 hvlo hvhi)))) in
+    let rw : hmax8 v' ≡ aabb_max_spec
+        (aabb_max_spec (aabb_max_spec (absmax_step (lane_f32 v 0) x0) (absmax_step (lane_f32 v 1) x1))
+                       (aabb_max_spec (absmax_step (lane_f32 v 2) x2) (absmax_step (lane_f32 v 3) x3)))
+        (aabb_max_spec (aabb_max_spec (absmax_step (lane_f32 v 4) x4) (absmax_step (lane_f32 v 5) x5))
+                       (aabb_max_spec (absmax_step (lane_f32 v 6) x6) (absmax_step (lane_f32 v 7) x7))) =
+        grind_qf only (e0, e1, e2, e3, e4, e5, e6, e7) in
+    subst (λ z. float_nonneg_eq z (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (hmax8 v) x0) x1) x2) x3) x4) x5) x6) x7))
+      (sym rw)
+      (float_nonneg_eq_trans _ _ _ comb1 (float_nonneg_eq_trans _ _ _ comb2 comb3))
+
+pull8_l : (a b x0 x1 x2 x3 x4 x5 x6 x7 : Float) → is_nonneg_float a → is_nonneg_float b
+    → float_nonneg_eq
+        (aabb_max_spec (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step a x0) x1) x2) x3) x4) x5) x6) x7) b)
+        (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (aabb_max_spec a b) x0) x1) x2) x3) x4) x5) x6) x7)
+pull8_l a b x0 x1 x2 x3 x4 x5 x6 x7 ha hb =
+    let ha4 = absmax_step_nonneg _ x3 (absmax_step_nonneg _ x2 (absmax_step_nonneg _ x1 (absmax_step_nonneg a x0 ha))) in
+    let s1 = pull4_l _ b x4 x5 x6 x7 ha4 hb in
+    let s2 = eq_absmax_step_congr _ _ x7 (eq_absmax_step_congr _ _ x6 (eq_absmax_step_congr _ _ x5 (eq_absmax_step_congr _ _ x4
+        (pull4_l a b x0 x1 x2 x3 ha hb)))) in
+    float_nonneg_eq_trans _ _ _ s1 s2
+
+pull8_r : (a b x0 x1 x2 x3 x4 x5 x6 x7 : Float) → is_nonneg_float a → is_nonneg_float b
+    → float_nonneg_eq
+        (aabb_max_spec a (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step b x0) x1) x2) x3) x4) x5) x6) x7))
+        (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (aabb_max_spec a b) x0) x1) x2) x3) x4) x5) x6) x7)
+pull8_r a b x0 x1 x2 x3 x4 x5 x6 x7 ha hb =
+    let hb4 = absmax_step_nonneg _ x3 (absmax_step_nonneg _ x2 (absmax_step_nonneg _ x1 (absmax_step_nonneg b x0 hb))) in
+    let s1 = pull4_r a _ x4 x5 x6 x7 ha hb4 in
+    let s2 = eq_absmax_step_congr _ _ x7 (eq_absmax_step_congr _ _ x6 (eq_absmax_step_congr _ _ x5 (eq_absmax_step_congr _ _ x4
+        (pull4_r a b x0 x1 x2 x3 ha hb)))) in
+    float_nonneg_eq_trans _ _ _ s1 s2
+
+absmax_fold32_step4 : (xs : List Float) (k : ℕ)
+    → absmax_fold32 xs (k + 4)
+      ≡ absmax_step (absmax_step (absmax_step (absmax_step (absmax_fold32 xs k) (lane_f32 xs k)) (lane_f32 xs (k + 1))) (lane_f32 xs (k + 2))) (lane_f32 xs (k + 3))
+absmax_fold32_step4 xs k =
+    let h4 : k + 4 ≡ suc (suc (suc (suc k))) = omega in
+    let h1 : suc k ≡ k + 1 = omega in
+    let h2 : suc (suc k) ≡ k + 2 = omega in
+    let h3 : suc (suc (suc k)) ≡ k + 3 = omega in
+    ap (absmax_fold32 xs) h4 ∙ grind_qf only (h1, h2, h3)
+
+absmax_fold64_step4 : (xs : List Float) (k : ℕ)
+    → absmax_fold64 xs (k + 4)
+      ≡ absmax_step (absmax_step (absmax_step (absmax_step (absmax_fold64 xs k) (lane_f64 xs k)) (lane_f64 xs (k + 1))) (lane_f64 xs (k + 2))) (lane_f64 xs (k + 3))
+absmax_fold64_step4 xs k =
+    let h4 : k + 4 ≡ suc (suc (suc (suc k))) = omega in
+    let h1 : suc k ≡ k + 1 = omega in
+    let h2 : suc (suc k) ≡ k + 2 = omega in
+    let h3 : suc (suc (suc k)) ≡ k + 3 = omega in
+    ap (absmax_fold64 xs) h4 ∙ grind_qf only (h1, h2, h3)
+
+absmax_fold32_step8 : (xs : List Float) (k : ℕ)
+    → absmax_fold32 xs (k + 8)
+      ≡ absmax_step (absmax_step (absmax_step (absmax_step
+          (absmax_step (absmax_step (absmax_step (absmax_step (absmax_fold32 xs k)
+            (lane_f32 xs k)) (lane_f32 xs (k + 1))) (lane_f32 xs (k + 2))) (lane_f32 xs (k + 3)))
+          (lane_f32 xs (k + 4))) (lane_f32 xs (k + 5))) (lane_f32 xs (k + 6))) (lane_f32 xs (k + 7))
+absmax_fold32_step8 xs k =
+    let h8 : k + 8 ≡ (k + 4) + 4 = omega in
+    let h1 = ap (absmax_fold32 xs) h8 ∙ absmax_fold32_step4 xs (k + 4) in
+    let h2 = absmax_fold32_step4 xs k in
+    let e5 : (k + 4) + 1 ≡ k + 5 = omega in
+    let e6 : (k + 4) + 2 ≡ k + 6 = omega in
+    let e7 : (k + 4) + 3 ≡ k + 7 = omega in
+    grind_qf only (h1, h2, e5, e6, e7)
+
+-- Push `float_nonneg_eq` through 4 or 8 `absmax_step`s.
+congr4 : (a b x0 x1 x2 x3 : Float) → float_nonneg_eq a b
+    → float_nonneg_eq
+        (absmax_step (absmax_step (absmax_step (absmax_step a x0) x1) x2) x3)
+        (absmax_step (absmax_step (absmax_step (absmax_step b x0) x1) x2) x3)
+congr4 a b x0 x1 x2 x3 h =
+    eq_absmax_step_congr _ _ x3 (eq_absmax_step_congr _ _ x2 (eq_absmax_step_congr _ _ x1 (eq_absmax_step_congr a b x0 h)))
+
+congr8 : (a b x0 x1 x2 x3 x4 x5 x6 x7 : Float) → float_nonneg_eq a b
+    → float_nonneg_eq
+        (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step a x0) x1) x2) x3) x4) x5) x6) x7)
+        (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step b x0) x1) x2) x3) x4) x5) x6) x7)
+congr8 a b x0 x1 x2 x3 x4 x5 x6 x7 h =
+    congr4 _ _ x4 x5 x6 x7 (congr4 a b x0 x1 x2 x3 h)
+
+-- ============================================================================
+-- 3. `absmax_f32_opt` Goals
+-- ============================================================================
+
+pub absmax_f32_opt-vec16-preserved {𝓁} : needs.absmax_f32_opt-vec16-preserved-goal {𝓁}
+absmax_f32_opt-vec16-preserved known =
+    let xs = known.args.xs.now in
+    let i = known.vec16.i in
+    let hv0 = known.vec16.invariant.2 in
+    let hv1 = known.vec16.invariant.3 in
+    let l0 : (l : ℕ) → l < 8 → lane_f32 known.absmax_step_f32x8-v0.result l ≡ absmax_step (lane_f32 known.vec16.v0 l) (lane_f32 xs (i + l)) =
+        λ l lt. known.absmax_step_f32x8-v0.ensures.value l lt ∙ ap (absmax_step (lane_f32 known.vec16.v0 l)) (known.load_f32x8.ensures.value l lt) in
+    let l1 : (l : ℕ) → l < 8 → lane_f32 known.absmax_step_f32x8-v1.result l ≡ absmax_step (lane_f32 known.vec16.v1 l) (lane_f32 xs ((i + 8) + l)) =
+        λ l lt. known.absmax_step_f32x8-v1.ensures.value l lt ∙ ap (absmax_step (lane_f32 known.vec16.v1 l)) (known.load_f32x8-2.ensures.value l lt) in
+    let p0 = hmax8_step_pull known.vec16.v0 known.absmax_step_f32x8-v0.result
+        (lane_f32 xs i) (lane_f32 xs (i + 1)) (lane_f32 xs (i + 2)) (lane_f32 xs (i + 3))
+        (lane_f32 xs (i + 4)) (lane_f32 xs (i + 5)) (lane_f32 xs (i + 6)) (lane_f32 xs (i + 7))
+        hv0
+        (l0 0 omega ∙ ap (λ k. absmax_step (lane_f32 known.vec16.v0 0) (lane_f32 xs k)) omega)
+        (l0 1 omega) (l0 2 omega) (l0 3 omega) (l0 4 omega) (l0 5 omega) (l0 6 omega) (l0 7 omega) in
+    let p1 = hmax8_step_pull known.vec16.v1 known.absmax_step_f32x8-v1.result
+        (lane_f32 xs (i + 8)) (lane_f32 xs ((i + 8) + 1)) (lane_f32 xs ((i + 8) + 2)) (lane_f32 xs ((i + 8) + 3))
+        (lane_f32 xs ((i + 8) + 4)) (lane_f32 xs ((i + 8) + 5)) (lane_f32 xs ((i + 8) + 6)) (lane_f32 xs ((i + 8) + 7))
+        hv1
+        (l1 0 omega ∙ ap (λ k. absmax_step (lane_f32 known.vec16.v1 0) (lane_f32 xs k)) omega)
+        (l1 1 omega) (l1 2 omega) (l1 3 omega) (l1 4 omega) (l1 5 omega) (l1 6 omega) (l1 7 omega) in
+    let hh0 = hmax8_nonneg known.vec16.v0 hv0 in
+    let hh1 = hmax8_nonneg known.vec16.v1 hv1 in
+    let s1 = eq_amax_congr _ _ _ _ p0 p1 in
+    let s2 = pull8_r _ (hmax8 known.vec16.v1)
+        (lane_f32 xs (i + 8)) (lane_f32 xs ((i + 8) + 1)) (lane_f32 xs ((i + 8) + 2)) (lane_f32 xs ((i + 8) + 3))
+        (lane_f32 xs ((i + 8) + 4)) (lane_f32 xs ((i + 8) + 5)) (lane_f32 xs ((i + 8) + 6)) (lane_f32 xs ((i + 8) + 7))
+        p0.1 hh1 in
+    let s3 = congr8 _ _
+        (lane_f32 xs (i + 8)) (lane_f32 xs ((i + 8) + 1)) (lane_f32 xs ((i + 8) + 2)) (lane_f32 xs ((i + 8) + 3))
+        (lane_f32 xs ((i + 8) + 4)) (lane_f32 xs ((i + 8) + 5)) (lane_f32 xs ((i + 8) + 6)) (lane_f32 xs ((i + 8) + 7))
+        (pull8_l (hmax8 known.vec16.v0) (hmax8 known.vec16.v1)
+          (lane_f32 xs i) (lane_f32 xs (i + 1)) (lane_f32 xs (i + 2)) (lane_f32 xs (i + 3))
+          (lane_f32 xs (i + 4)) (lane_f32 xs (i + 5)) (lane_f32 xs (i + 6)) (lane_f32 xs (i + 7))
+          hh0 hh1) in
+    let s4 = congr8 _ _
+        (lane_f32 xs (i + 8)) (lane_f32 xs ((i + 8) + 1)) (lane_f32 xs ((i + 8) + 2)) (lane_f32 xs ((i + 8) + 3))
+        (lane_f32 xs ((i + 8) + 4)) (lane_f32 xs ((i + 8) + 5)) (lane_f32 xs ((i + 8) + 6)) (lane_f32 xs ((i + 8) + 7))
+        (congr8 _ _
+          (lane_f32 xs i) (lane_f32 xs (i + 1)) (lane_f32 xs (i + 2)) (lane_f32 xs (i + 3))
+          (lane_f32 xs (i + 4)) (lane_f32 xs (i + 5)) (lane_f32 xs (i + 6)) (lane_f32 xs (i + 7))
+          known.vec16.invariant.1) in
+    let hi16 : i + 16 ≡ (i + 8) + 8 = omega in
+    let hfold : absmax_fold32 xs known.i.result ≡ _ =
+        ap (absmax_fold32 xs) (known.i.is ∙ hi16)
+        ∙ absmax_fold32_step8 xs (i + 8)
+        ∙ ap (λ z. absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step (absmax_step z
+              (lane_f32 xs (i + 8))) (lane_f32 xs ((i + 8) + 1))) (lane_f32 xs ((i + 8) + 2))) (lane_f32 xs ((i + 8) + 3)))
+              (lane_f32 xs ((i + 8) + 4))) (lane_f32 xs ((i + 8) + 5))) (lane_f32 xs ((i + 8) + 6))) (lane_f32 xs ((i + 8) + 7)))
+            (absmax_fold32_step8 xs i) in
+    let main = float_nonneg_eq_trans _ _ _ s1 (float_nonneg_eq_trans _ _ _ s2 (float_nonneg_eq_trans _ _ _ s3 s4)) in
+    ( omega
+    , subst (float_nonneg_eq (aabb_max_spec (hmax8 known.absmax_step_f32x8-v0.result) (hmax8 known.absmax_step_f32x8-v1.result))) (sym hfold) main
+    , λ l lt. subst is_nonneg_float (sym (l0 l lt)) (absmax_step_nonneg _ _ (hv0 l lt))
+    , λ l lt. subst is_nonneg_float (sym (l1 l lt)) (absmax_step_nonneg _ _ (hv1 l lt))
+    )
+
+pub absmax_f32_opt-vec8-init {𝓁} : needs.absmax_f32_opt-vec8-init-goal {𝓁}
+absmax_f32_opt-vec8-init known =
+    let hdist = hmax8_amax_dist known.vec16.v0 known.vec16.v1 known.amax_f32x8-vacc.result
+        known.vec16.invariant.2 known.vec16.invariant.3 known.amax_f32x8-vacc.ensures.value in
+    ( known.vec16.invariant.0
+    , float_nonneg_eq_trans _ _ _ hdist known.vec16.invariant.1
+    , λ l lt. subst is_nonneg_float (sym (known.amax_f32x8-vacc.ensures.value l lt))
+        (amax_nonneg _ _ (known.vec16.invariant.2 l lt) (known.vec16.invariant.3 l lt))
+    )
+
+pub absmax_f32_opt-vec8-preserved {𝓁} : needs.absmax_f32_opt-vec8-preserved-goal {𝓁}
+absmax_f32_opt-vec8-preserved known =
+    let xs = known.args.xs.now in
+    let i8 = known.vec8.i8 in
+    let hv = known.vec8.invariant.2 in
+    let lv : (l : ℕ) → l < 8 → lane_f32 known.absmax_step_f32x8-vacc.result l ≡ absmax_step (lane_f32 known.vec8.vacc l) (lane_f32 xs (i8 + l)) =
+        λ l lt. known.absmax_step_f32x8-vacc.ensures.value l lt ∙ ap (absmax_step (lane_f32 known.vec8.vacc l)) (known.load_f32x8-3.ensures.value l lt) in
+    let p = hmax8_step_pull known.vec8.vacc known.absmax_step_f32x8-vacc.result
+        (lane_f32 xs i8) (lane_f32 xs (i8 + 1)) (lane_f32 xs (i8 + 2)) (lane_f32 xs (i8 + 3))
+        (lane_f32 xs (i8 + 4)) (lane_f32 xs (i8 + 5)) (lane_f32 xs (i8 + 6)) (lane_f32 xs (i8 + 7))
+        hv
+        (lv 0 omega ∙ ap (λ k. absmax_step (lane_f32 known.vec8.vacc 0) (lane_f32 xs k)) omega)
+        (lv 1 omega) (lv 2 omega) (lv 3 omega) (lv 4 omega) (lv 5 omega) (lv 6 omega) (lv 7 omega) in
+    let c = congr8 _ _
+        (lane_f32 xs i8) (lane_f32 xs (i8 + 1)) (lane_f32 xs (i8 + 2)) (lane_f32 xs (i8 + 3))
+        (lane_f32 xs (i8 + 4)) (lane_f32 xs (i8 + 5)) (lane_f32 xs (i8 + 6)) (lane_f32 xs (i8 + 7))
+        known.vec8.invariant.1 in
+    let hfold = ap (absmax_fold32 xs) known.i8.is ∙ absmax_fold32_step8 xs i8 in
+    ( omega
+    , subst (float_nonneg_eq (hmax8 known.absmax_step_f32x8-vacc.result)) (sym hfold) (float_nonneg_eq_trans _ _ _ p c)
+    , λ l lt. subst is_nonneg_float (sym (lv l lt)) (absmax_step_nonneg _ _ (hv l lt))
+    )
+
+pub absmax_f32_opt-tail-preserved {𝓁} : needs.absmax_f32_opt-tail-preserved-goal {𝓁}
+absmax_f32_opt-tail-preserved known =
+    let xs = known.args.xs.now in
+    let it = known.tail.it in
+    let helem = elem_lane_f32 xs it it known.element-xs.value refl known.element-xs.is in
+    let hacc : known.amax32-acc-2.result ≡ absmax_step known.tail.acc (lane_f32 xs it) =
+        known.amax32-acc-2.ensures.value
+        ∙ ap (aabb_max_spec known.tail.acc) known.abs.ensures.value
+        ∙ ap (absmax_step known.tail.acc) helem in
+    let hstep = eq_absmax_step_congr known.tail.acc (absmax_fold32 xs it) (lane_f32 xs it) known.tail.invariant.1 in
+    let hsuc : it + 1 ≡ suc it = omega in
+    let hfold : absmax_fold32 xs known.it.result ≡ absmax_step (absmax_fold32 xs it) (lane_f32 xs it) =
+        ap (absmax_fold32 xs) (known.it.is ∙ hsuc) in
+    ( omega
+    , subst (float_nonneg_eq known.amax32-acc-2.result) (sym hfold)
+        (subst (λ z. float_nonneg_eq z (absmax_step (absmax_fold32 xs it) (lane_f32 xs it))) (sym hacc) hstep)
+    )
+
+-- ============================================================================
+-- 4. `absmax_f64_opt` Goals
+-- ============================================================================
+
+pub absmax_f64_opt-vec8-preserved {𝓁} : needs.absmax_f64_opt-vec8-preserved-goal {𝓁}
+absmax_f64_opt-vec8-preserved known =
+    let xs = known.args.xs.now in
+    let i = known.vec8.i in
+    let hv0 = known.vec8.invariant.2 in
+    let hv1 = known.vec8.invariant.3 in
+    let l0 : (l : ℕ) → l < 4 → lane_f64 known.absmax_step_f64x4-v0.result l ≡ absmax_step (lane_f64 known.vec8.v0 l) (lane_f64 xs (i + l)) =
+        λ l lt. known.absmax_step_f64x4-v0.ensures.value l lt ∙ ap (absmax_step (lane_f64 known.vec8.v0 l)) (known.load_f64x4.ensures.value l lt) in
+    let l1 : (l : ℕ) → l < 4 → lane_f64 known.absmax_step_f64x4-v1.result l ≡ absmax_step (lane_f64 known.vec8.v1 l) (lane_f64 xs ((i + 4) + l)) =
+        λ l lt. known.absmax_step_f64x4-v1.ensures.value l lt ∙ ap (absmax_step (lane_f64 known.vec8.v1 l)) (known.load_f64x4-2.ensures.value l lt) in
+    let p0 = hmax4_step_pull known.vec8.v0 known.absmax_step_f64x4-v0.result
+        (lane_f64 xs i) (lane_f64 xs (i + 1)) (lane_f64 xs (i + 2)) (lane_f64 xs (i + 3))
+        hv0
+        (l0 0 omega ∙ ap (λ k. absmax_step (lane_f64 known.vec8.v0 0) (lane_f64 xs k)) omega)
+        (l0 1 omega) (l0 2 omega) (l0 3 omega) in
+    let p1 = hmax4_step_pull known.vec8.v1 known.absmax_step_f64x4-v1.result
+        (lane_f64 xs (i + 4)) (lane_f64 xs ((i + 4) + 1)) (lane_f64 xs ((i + 4) + 2)) (lane_f64 xs ((i + 4) + 3))
+        hv1
+        (l1 0 omega ∙ ap (λ k. absmax_step (lane_f64 known.vec8.v1 0) (lane_f64 xs k)) omega)
+        (l1 1 omega) (l1 2 omega) (l1 3 omega) in
+    let hh0 = hmax4_nonneg known.vec8.v0 hv0 in
+    let hh1 = hmax4_nonneg known.vec8.v1 hv1 in
+    let s1 = eq_amax_congr _ _ _ _ p0 p1 in
+    let s2 = pull4_r _ (hmax4 known.vec8.v1)
+        (lane_f64 xs (i + 4)) (lane_f64 xs ((i + 4) + 1)) (lane_f64 xs ((i + 4) + 2)) (lane_f64 xs ((i + 4) + 3))
+        p0.1 hh1 in
+    let s3 = congr4 _ _
+        (lane_f64 xs (i + 4)) (lane_f64 xs ((i + 4) + 1)) (lane_f64 xs ((i + 4) + 2)) (lane_f64 xs ((i + 4) + 3))
+        (pull4_l (hmax4 known.vec8.v0) (hmax4 known.vec8.v1)
+          (lane_f64 xs i) (lane_f64 xs (i + 1)) (lane_f64 xs (i + 2)) (lane_f64 xs (i + 3))
+          hh0 hh1) in
+    let s4 = congr4 _ _
+        (lane_f64 xs (i + 4)) (lane_f64 xs ((i + 4) + 1)) (lane_f64 xs ((i + 4) + 2)) (lane_f64 xs ((i + 4) + 3))
+        (congr4 _ _
+          (lane_f64 xs i) (lane_f64 xs (i + 1)) (lane_f64 xs (i + 2)) (lane_f64 xs (i + 3))
+          known.vec8.invariant.1) in
+    let hi8 : i + 8 ≡ (i + 4) + 4 = omega in
+    let hfold : absmax_fold64 xs known.i.result ≡ _ =
+        ap (absmax_fold64 xs) (known.i.is ∙ hi8)
+        ∙ absmax_fold64_step4 xs (i + 4)
+        ∙ ap (λ z. absmax_step (absmax_step (absmax_step (absmax_step z
+              (lane_f64 xs (i + 4))) (lane_f64 xs ((i + 4) + 1))) (lane_f64 xs ((i + 4) + 2))) (lane_f64 xs ((i + 4) + 3)))
+            (absmax_fold64_step4 xs i) in
+    let main = float_nonneg_eq_trans _ _ _ s1 (float_nonneg_eq_trans _ _ _ s2 (float_nonneg_eq_trans _ _ _ s3 s4)) in
+    ( omega
+    , subst (float_nonneg_eq (aabb_max_spec (hmax4 known.absmax_step_f64x4-v0.result) (hmax4 known.absmax_step_f64x4-v1.result))) (sym hfold) main
+    , λ l lt. subst is_nonneg_float (sym (l0 l lt)) (absmax_step_nonneg _ _ (hv0 l lt))
+    , λ l lt. subst is_nonneg_float (sym (l1 l lt)) (absmax_step_nonneg _ _ (hv1 l lt))
+    )
+
+pub absmax_f64_opt-vec4-init {𝓁} : needs.absmax_f64_opt-vec4-init-goal {𝓁}
+absmax_f64_opt-vec4-init known =
+    let hdist = hmax4_amax_dist known.vec8.v0 known.vec8.v1 known.amax_f64x4-vacc.result
+        known.vec8.invariant.2 known.vec8.invariant.3 known.amax_f64x4-vacc.ensures.value in
+    ( known.vec8.invariant.0
+    , float_nonneg_eq_trans _ _ _ hdist known.vec8.invariant.1
+    , λ l lt. subst is_nonneg_float (sym (known.amax_f64x4-vacc.ensures.value l lt))
+        (amax_nonneg _ _ (known.vec8.invariant.2 l lt) (known.vec8.invariant.3 l lt))
+    )
+
+pub absmax_f64_opt-vec4-preserved {𝓁} : needs.absmax_f64_opt-vec4-preserved-goal {𝓁}
+absmax_f64_opt-vec4-preserved known =
+    let xs = known.args.xs.now in
+    let i4 = known.vec4.i4 in
+    let hv = known.vec4.invariant.2 in
+    let lv : (l : ℕ) → l < 4 → lane_f64 known.absmax_step_f64x4-vacc.result l ≡ absmax_step (lane_f64 known.vec4.vacc l) (lane_f64 xs (i4 + l)) =
+        λ l lt. known.absmax_step_f64x4-vacc.ensures.value l lt ∙ ap (absmax_step (lane_f64 known.vec4.vacc l)) (known.load_f64x4-3.ensures.value l lt) in
+    let p = hmax4_step_pull known.vec4.vacc known.absmax_step_f64x4-vacc.result
+        (lane_f64 xs i4) (lane_f64 xs (i4 + 1)) (lane_f64 xs (i4 + 2)) (lane_f64 xs (i4 + 3))
+        hv
+        (lv 0 omega ∙ ap (λ k. absmax_step (lane_f64 known.vec4.vacc 0) (lane_f64 xs k)) omega)
+        (lv 1 omega) (lv 2 omega) (lv 3 omega) in
+    let c = congr4 _ _
+        (lane_f64 xs i4) (lane_f64 xs (i4 + 1)) (lane_f64 xs (i4 + 2)) (lane_f64 xs (i4 + 3))
+        known.vec4.invariant.1 in
+    let hfold = ap (absmax_fold64 xs) known.i4.is ∙ absmax_fold64_step4 xs i4 in
+    ( omega
+    , subst (float_nonneg_eq (hmax4 known.absmax_step_f64x4-vacc.result)) (sym hfold) (float_nonneg_eq_trans _ _ _ p c)
+    , λ l lt. subst is_nonneg_float (sym (lv l lt)) (absmax_step_nonneg _ _ (hv l lt))
+    )
+
+pub absmax_f64_opt-tail-preserved {𝓁} : needs.absmax_f64_opt-tail-preserved-goal {𝓁}
+absmax_f64_opt-tail-preserved known =
+    let xs = known.args.xs.now in
+    let it = known.tail.it in
+    let helem = elem_lane_f64 xs it it known.element-xs.value refl known.element-xs.is in
+    let hacc : known.amax64-acc-2.result ≡ absmax_step known.tail.acc (lane_f64 xs it) =
+        known.amax64-acc-2.ensures.value
+        ∙ ap (aabb_max_spec known.tail.acc) known.abs.ensures.value
+        ∙ ap (absmax_step known.tail.acc) helem in
+    let hstep = eq_absmax_step_congr known.tail.acc (absmax_fold64 xs it) (lane_f64 xs it) known.tail.invariant.1 in
+    let hsuc : it + 1 ≡ suc it = omega in
+    let hfold : absmax_fold64 xs known.it.result ≡ absmax_step (absmax_fold64 xs it) (lane_f64 xs it) =
+        ap (absmax_fold64 xs) (known.it.is ∙ hsuc) in
+    ( omega
+    , subst (float_nonneg_eq known.amax64-acc-2.result) (sym hfold)
+        (subst (λ z. float_nonneg_eq z (absmax_step (absmax_fold64 xs it) (lane_f64 xs it))) (sym hacc) hstep)
+    )

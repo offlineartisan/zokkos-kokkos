@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "kokkos_half_convert",
+    proved = True,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_dsp_proofs//dsp_core",
+    ],
+)
+
+rattle_test(
+    name = "kokkos_half_convert_test",
+    size = "small",
+    crate = ":kokkos_half_convert",
+    o3 = True,
+    proved = True,
+)

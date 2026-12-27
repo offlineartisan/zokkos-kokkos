@@ -10,28 +10,30 @@ CACHE="${RATTLE_BAZEL_DISK_CACHE:-$HOME/.cache/rattle-bazel-disk-cache}"
 
 echo "=== [1/7] Bazel 0-axiom formal proof & test verification ==="
 cd "$KRO"
-bazel test --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" --nocache_test_results \
+bazel test --jobs=4 --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" --nocache_test_results \
   @rattle_dsp_proofs//dsp_core:dsp_core_test \
   @rattle_dsp_proofs//math_f64:math_f64_test \
-  //simd_exp_tanh:all \
-  //simd_hypot_log:all \
-  //complex_simd:all \
-  //scan_reduce_prng:all \
-  //floor_simd_math:all \
-  //floor_simd_math_f64:all \
-  //floor_complex:all \
-  //floor_scan_rng:all
+  @rattle_dsp_proofs//math_f32/exp_tanh:all \
+  @rattle_dsp_proofs//math_f32/hypot_log:all \
+  @rattle_dsp_proofs//math_f32/floor:all \
+  @rattle_dsp_proofs//math_f32/sleef_base:all \
+  @rattle_dsp_proofs//math_f32/sleef_opt:all \
+  @rattle_dsp_proofs//complex_simd/base:all \
+  @rattle_dsp_proofs//complex_simd/floor:all \
+  @rattle_dsp_proofs//scan_rng/base:all \
+  @rattle_dsp_proofs//scan_rng/floor:all \
+  //half_convert:all \
+  //simd_extra:all
 
-bazel build --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" //:kokkos_bridge //:libkokkos_rattle.so
+bazel build --jobs=4 --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" //:kokkos_bridge //:libkokkos_rattle.so
 mkdir -p "$KRO/build"
 cp -f "$KRO/bazel-bin/libkokkos_rattle.so" "$KRO/build/libkokkos_rattle.so"
 
-echo "=== [2/7] 0-axiom & dup_scan audit ==="
-if rg -n '^\s*axiom\b|\bunproved\b|proved\s*=\s*False' \
-    "$KRO/simd_exp_tanh" "$KRO/simd_hypot_log" "$KRO/complex_simd" "$KRO/scan_reduce_prng" \
-    "$KRO/floor_simd_math" "$KRO/floor_simd_math_f64" "$KRO/floor_complex" "$KRO/floor_scan_rng" \
+echo "=== [2/7] 0-axiom, 0-unsafe-block & dup_scan audit ==="
+if rg -n '^\s*axiom\b|\bunproved\b|proved\s*=\s*False|\bunsafe\s*\{' \
+    "$KRO/half_convert" "$KRO/simd_extra" \
     "$KRO/src" "$KRO/proofs" "$KRO/BUILD.bazel"; then
-  echo "ERROR: Found axiom/unproved/proved=False!" >&2
+  echo "ERROR: Found axiom/unproved/proved=False/unsafe block!" >&2
   exit 1
 fi
 DUP_OUT="$(python3 "$RATTLE_DSP/docs/dsp/tools/dup_scan.py" --min 2 --extra "$KRO")"
@@ -39,17 +41,18 @@ if echo "$DUP_OUT" | grep -q "DUPLICATE"; then
   echo "$DUP_OUT" >&2
   exit 1
 fi
-echo "0-axiom and 0-duplicate gates PASSED."
+echo "0-axiom, 0-unsafe-block, and 0-duplicate gates PASSED."
 
 echo "=== [3/7] objdump -d audit on libkokkos_rattle.so ==="
 FMA_CNT="$(objdump -d "$KRO/build/libkokkos_rattle.so" | grep -c 'vfmadd\|vfmsub\|vfnmadd' || true)"
 YMM_CNT="$(objdump -d "$KRO/build/libkokkos_rattle.so" | grep -c '%ymm' || true)"
 SYM_CNT="$(nm -D --defined-only "$KRO/build/libkokkos_rattle.so" | grep -c ' T kokkos_rattle_' || true)"
-if [ "$FMA_CNT" -lt 1000 ] || [ "$YMM_CNT" -lt 4000 ] || [ "$SYM_CNT" -lt 45 ]; then
-  echo "ERROR: Unexpectedly low SIMD/FMA/symbol count (fma=$FMA_CNT, ymm=$YMM_CNT, syms=$SYM_CNT)" >&2
+UD2_CNT="$(objdump -d "$KRO/build/libkokkos_rattle.so" | awk '/^[0-9a-f]+ <kokkos_rattle_/{in_fn=1} /^$/{in_fn=0} in_fn && /\tud2\b/{c++} END{print c+0}')"
+if [ "$FMA_CNT" -lt 1000 ] || [ "$YMM_CNT" -lt 4000 ] || [ "$SYM_CNT" -lt 68 ] || [ "$UD2_CNT" -ne 0 ]; then
+  echo "ERROR: Unexpected SIMD/FMA/symbol/ud2 count (fma=$FMA_CNT, ymm=$YMM_CNT, syms=$SYM_CNT, ud2=$UD2_CNT)" >&2
   exit 1
 fi
-echo "libkokkos_rattle.so SIMD audit PASSED (fma=$FMA_CNT, ymm=$YMM_CNT, syms=$SYM_CNT)."
+echo "libkokkos_rattle.so SIMD audit PASSED (fma=$FMA_CNT, ymm=$YMM_CNT, syms=$SYM_CNT, ud2=$UD2_CNT)."
 
 echo "=== [4/7] Direct C++ <-> libkokkos_rattle.so FFI parity ==="
 g++ -O3 -std=c++20 -march=znver4 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror \

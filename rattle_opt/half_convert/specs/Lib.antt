@@ -1,0 +1,9 @@
+-- Kokkos half_t (FP16) & bhalf_t (BF16) conversion and total-order radix-key specifications.
+-- Re-exports bit-level specs directly from `@rattle_dsp_proofs//dsp_core` (zero duplication).
+
+pub from Rattle.dsp_core.specs.FloatFormats use
+    BF16_CANON_NAN, F32_ABS_MASK, F32_INF_BITS, F32_SIGN_DIV, FP16_CANON_NAN, FP16_EXP_BIAS_DIFF,
+    FP16_INF_BITS, FP16_NORM_MIN_BITS, FP16_NORM_SPAN, FP16_OVERFLOW_BITS, FP16_UNDERFLOW_BITS,
+    bf16_branchless_16, bf16_rne_law, bf16_to_f32_bits_spec, f32_abs_bits, f32_is_nan_bits,
+    f32_sign16, f32_to_bf16_spec, f32_to_fp16_spec, fp16_eq_ieee, fp16_gt_ieee, fp16_is_nan,
+    fp16_lt_ieee, fp16_normal_rne_law, fp16_radix_key, fp16_subnormal_mag, fp16_subnormal_rne_law

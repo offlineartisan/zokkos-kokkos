@@ -572,3 +572,226 @@ pub extern "C" fn kokkos_rattle_xorshift64_floor(seed: u64, out: &mut [u64]) -> 
 {
     kokkos_floor_scan_rng::xorshift64_batch_floor(seed, out)
 }
+
+// ============================================================================
+// Track 5: AVX2 FMA Trig & Cbrt via @rattle_dsp_proofs//math_f32/{sleef_base,sleef_opt}
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_sin_f32_base(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    sleef_base::sinf_u35_base(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_sin_f32_opt(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    sleef_opt::sinf_u35_opt(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_cos_f32_base(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    sleef_base::cosf_u35_base(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_cos_f32_opt(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    sleef_opt::cosf_u35_opt(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_atan_f32_base(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    sleef_base::atanf_u35_base(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_atan_f32_opt(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    sleef_opt::atanf_u35_opt(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_cbrt_f32_base(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    sleef_base::cbrtf_u35_base(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_cbrt_f32_opt(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    sleef_opt::cbrtf_u35_opt(inp, out);
+}
+
+// ============================================================================
+// Track 6: Kokkos half_t / bhalf_t Exact IEEE-754 RNE & FP16 Radix Keys
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_f32_to_bf16_base(inp: &[u32], out: &mut [u16])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    kokkos_half_convert::f32_to_bf16_batch_base(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_f32_to_bf16_opt(inp: &[u32], out: &mut [u16])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    kokkos_half_convert::f32_to_bf16_batch_opt(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_bf16_to_f32_base(inp: &[u16], out: &mut [u32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    kokkos_half_convert::bf16_to_f32_batch_base(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_bf16_to_f32_opt(inp: &[u16], out: &mut [u32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    kokkos_half_convert::bf16_to_f32_batch_opt(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_f32_to_fp16_base(inp: &[u32], out: &mut [u16])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    kokkos_half_convert::f32_to_fp16_batch_base(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_f32_to_fp16_opt(inp: &[u32], out: &mut [u16])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    kokkos_half_convert::f32_to_fp16_batch_opt(inp, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_fp16_radix_key_base(inp: &[u16], out: &mut [u16], ascend: u8)
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    kokkos_half_convert::fp16_radix_key_batch_base(inp, out, ascend != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_fp16_radix_key_opt(inp: &[u16], out: &mut [u16], ascend: u8)
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    kokkos_half_convert::fp16_radix_key_batch_opt(inp, out, ascend != 0);
+}
+
+// ============================================================================
+// Track 7: Binary64 Conjugate Complex Multiply & IEEE-754 AbsMax Reductions
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_conj_cmul_f64_base(
+    ar: &[f64],
+    ai: &[f64],
+    br: &[f64],
+    bi: &[f64],
+    or: &mut [f64],
+    oi: &mut [f64],
+)
+    requires {
+        (length ai.now ≡ length ar.now)
+        × (length br.now ≡ length ar.now)
+        × (length bi.now ≡ length ar.now)
+        × (length or.old ≡ length ar.now)
+        × (length oi.old ≡ length ar.now)
+    }
+    ensures { (length or.new ≡ length or.old) × (length oi.new ≡ length oi.old) }
+{
+    kokkos_simd_extra::conj_cmul_f64_batch_base(ar, ai, br, bi, or, oi);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_conj_cmul_f64_opt(
+    ar: &[f64],
+    ai: &[f64],
+    br: &[f64],
+    bi: &[f64],
+    or: &mut [f64],
+    oi: &mut [f64],
+)
+    requires {
+        (length ai.now ≡ length ar.now)
+        × (length br.now ≡ length ar.now)
+        × (length bi.now ≡ length ar.now)
+        × (length or.old ≡ length ar.now)
+        × (length oi.old ≡ length ar.now)
+    }
+    ensures { (length or.new ≡ length or.old) × (length oi.new ≡ length oi.old) }
+{
+    kokkos_simd_extra::conj_cmul_f64_batch_opt(ar, ai, br, bi, or, oi);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_conj_cmul_f64_floor(
+    ar: &[f64],
+    ai: &[f64],
+    br: &[f64],
+    bi: &[f64],
+    or: &mut [f64],
+    oi: &mut [f64],
+)
+    requires {
+        (length ai.now ≡ length ar.now)
+        × (length br.now ≡ length ar.now)
+        × (length bi.now ≡ length ar.now)
+        × (length or.old ≡ length ar.now)
+        × (length oi.old ≡ length ar.now)
+    }
+    ensures { (length or.new ≡ length or.old) × (length oi.new ≡ length oi.old) }
+{
+    kokkos_simd_extra::conj_cmul_f64_batch_floor(ar, ai, br, bi, or, oi);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_absmax_f32_base(xs: &[f32]) -> f32 {
+    kokkos_simd_extra::absmax_f32_base(xs)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_absmax_f32_opt(xs: &[f32]) -> f32 {
+    kokkos_simd_extra::absmax_f32_opt(xs)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_absmax_f64_base(xs: &[f64]) -> f64 {
+    kokkos_simd_extra::absmax_f64_base(xs)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_rattle_absmax_f64_opt(xs: &[f64]) -> f64 {
+    kokkos_simd_extra::absmax_f64_opt(xs)
+}

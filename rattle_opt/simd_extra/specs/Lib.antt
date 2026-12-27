@@ -1,0 +1,23 @@
+-- Kokkos binary64 conjugate complex multiply & IEEE-754 absmax reduction specifications.
+-- Re-exports all core specs directly from `@rattle_dsp_proofs//dsp_core` (zero duplication).
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.dsp_core.specs.Lanes use lane_f32, lane_f64, zero32, zero64
+from Rattle.dsp_core.specs.Lemmas.FloatMinMax use absmax_step
+from RattleIeee.Float use Float
+from std.List use List
+
+pub from Rattle.dsp_core.specs.Complex use conj_cmul_fma64
+pub from Rattle.dsp_core.specs.Geom use aabb_max_spec
+pub from Rattle.dsp_core.specs.Lanes use clane_f32, clane_f64, lane_f32, lane_f64, zero32, zero64
+pub from Rattle.dsp_core.specs.Lemmas.FloatMinMax use absmax_step, float_nonneg_eq, is_nonneg_float
+
+-- Sequential IEEE-754 absmax prefix fold over binary32 slices (starting at +0.0).
+abbrev pub absmax_fold32 : List Float → ℕ → Float
+absmax_fold32 _ zero = zero32
+absmax_fold32 xs (suc k) = absmax_step (absmax_fold32 xs k) (lane_f32 xs k)
+
+-- Sequential IEEE-754 absmax prefix fold over binary64 slices (starting at +0.0).
+abbrev pub absmax_fold64 : List Float → ℕ → Float
+absmax_fold64 _ zero = zero64
+absmax_fold64 xs (suc k) = absmax_step (absmax_fold64 xs k) (lane_f64 xs k)

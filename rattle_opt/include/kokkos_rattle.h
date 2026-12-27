@@ -198,6 +198,83 @@ uint64_t kokkos_rattle_inscan_u64_floor(const uint64_t* inp_ptr, size_t inp_len,
                                         uint64_t* out_ptr, size_t out_len);
 uint64_t kokkos_rattle_xorshift64_floor(uint64_t seed, uint64_t* out_ptr, size_t out_len);
 
+// ============================================================================
+// Track 5: AVX2 FMA Trig & Cbrt (via @rattle_dsp_proofs//math_f32/sleef_{base,opt})
+// ============================================================================
+void kokkos_rattle_sin_f32_base(const float* inp_ptr, size_t inp_len,
+                                float* out_ptr, size_t out_len);
+void kokkos_rattle_sin_f32_opt(const float* inp_ptr, size_t inp_len,
+                               float* out_ptr, size_t out_len);
+
+void kokkos_rattle_cos_f32_base(const float* inp_ptr, size_t inp_len,
+                                float* out_ptr, size_t out_len);
+void kokkos_rattle_cos_f32_opt(const float* inp_ptr, size_t inp_len,
+                               float* out_ptr, size_t out_len);
+
+void kokkos_rattle_atan_f32_base(const float* inp_ptr, size_t inp_len,
+                                 float* out_ptr, size_t out_len);
+void kokkos_rattle_atan_f32_opt(const float* inp_ptr, size_t inp_len,
+                                float* out_ptr, size_t out_len);
+
+void kokkos_rattle_cbrt_f32_base(const float* inp_ptr, size_t inp_len,
+                                 float* out_ptr, size_t out_len);
+void kokkos_rattle_cbrt_f32_opt(const float* inp_ptr, size_t inp_len,
+                                float* out_ptr, size_t out_len);
+
+// ============================================================================
+// Track 6: Kokkos half_t / bhalf_t Exact IEEE-754 RNE & FP16 Radix Keys
+// (0-LSB scalar == AVX2 u32x8, backed by @rattle_dsp_proofs//dsp_core)
+// ============================================================================
+void kokkos_rattle_f32_to_bf16_base(const uint32_t* inp_ptr, size_t inp_len,
+                                    uint16_t* out_ptr, size_t out_len);
+void kokkos_rattle_f32_to_bf16_opt(const uint32_t* inp_ptr, size_t inp_len,
+                                   uint16_t* out_ptr, size_t out_len);
+
+void kokkos_rattle_bf16_to_f32_base(const uint16_t* inp_ptr, size_t inp_len,
+                                    uint32_t* out_ptr, size_t out_len);
+void kokkos_rattle_bf16_to_f32_opt(const uint16_t* inp_ptr, size_t inp_len,
+                                   uint32_t* out_ptr, size_t out_len);
+
+void kokkos_rattle_f32_to_fp16_base(const uint32_t* inp_ptr, size_t inp_len,
+                                    uint16_t* out_ptr, size_t out_len);
+void kokkos_rattle_f32_to_fp16_opt(const uint32_t* inp_ptr, size_t inp_len,
+                                   uint16_t* out_ptr, size_t out_len);
+
+void kokkos_rattle_fp16_radix_key_base(const uint16_t* inp_ptr, size_t inp_len,
+                                       uint16_t* out_ptr, size_t out_len,
+                                       uint8_t ascend);
+void kokkos_rattle_fp16_radix_key_opt(const uint16_t* inp_ptr, size_t inp_len,
+                                      uint16_t* out_ptr, size_t out_len,
+                                      uint8_t ascend);
+
+// ============================================================================
+// Track 7: Binary64 Conjugate Complex Multiply & IEEE-754 AbsMax Reductions
+// ============================================================================
+void kokkos_rattle_conj_cmul_f64_base(const double* ar_ptr, size_t ar_len,
+                                      const double* ai_ptr, size_t ai_len,
+                                      const double* br_ptr, size_t br_len,
+                                      const double* bi_ptr, size_t bi_len,
+                                      double* or_ptr, size_t or_len,
+                                      double* oi_ptr, size_t oi_len);
+void kokkos_rattle_conj_cmul_f64_opt(const double* ar_ptr, size_t ar_len,
+                                     const double* ai_ptr, size_t ai_len,
+                                     const double* br_ptr, size_t br_len,
+                                     const double* bi_ptr, size_t bi_len,
+                                     double* or_ptr, size_t or_len,
+                                     double* oi_ptr, size_t oi_len);
+void kokkos_rattle_conj_cmul_f64_floor(const double* ar_ptr, size_t ar_len,
+                                       const double* ai_ptr, size_t ai_len,
+                                       const double* br_ptr, size_t br_len,
+                                       const double* bi_ptr, size_t bi_len,
+                                       double* or_ptr, size_t or_len,
+                                       double* oi_ptr, size_t oi_len);
+
+float kokkos_rattle_absmax_f32_base(const float* xs_ptr, size_t xs_len);
+float kokkos_rattle_absmax_f32_opt(const float* xs_ptr, size_t xs_len);
+
+double kokkos_rattle_absmax_f64_base(const double* xs_ptr, size_t xs_len);
+double kokkos_rattle_absmax_f64_opt(const double* xs_ptr, size_t xs_len);
+
 #ifdef __cplusplus
 }
 #endif

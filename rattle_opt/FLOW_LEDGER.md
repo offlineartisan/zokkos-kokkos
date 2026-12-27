@@ -138,3 +138,58 @@ Full hardware roofline analysis, `llvm-mca -mcpu=znver4` port-pressure proofs, 4
   - `bash scripts/check.sh` (updated to include `@rattle_dsp_proofs//math_f64:math_f64_test`): **exit code `0`** (ALL 7 gates PASS, 10/10 Bazel tests PASS, `libkokkos_rattle.so` SIMD audit: `fma=1571, ymm=5122, syms=45`, C++ & Zokkos FFI parity PASS, cross-arch QEMU/macOS/WASM PASS).
   - `dup_scan.py --min 2 --extra <kokkos>/rattle_opt`: **0 `DUPLICATE` lines** (0 cross-library duplicates).
   - 0-axiom / 0-`unsafe`-block audit: **0 axioms**, **0 `unproved`**, **0 `proved = False`**, **0 `unsafe { ... }` blocks** (only Rust 2024 `#[unsafe(no_mangle)]` FFI export attributes in `src/lib.rt`).
+
+## Stage 10: `@rattle_dsp_proofs` (`3721009d4`, 2026-12-27) Full Deduplication, New Proved Kernels (`//half_convert`, `//simd_extra`, `sleef_opt`), & Clean Native C++ `perf/rattle-opt` (`5fc9866ed`)
+
+- **Rattlecage Upgrade (`feature/rattle-opt`, 0 axioms, 0 `unproved`, 0 `proved = False`, 0 `unsafe { ... }` blocks, 0 `ud2` across entire `libkokkos_rattle.so`, 0 `DUPLICATE` across all 10 permissive forks):**
+  - **Full deduplication against `@rattle_dsp_proofs` (`3721009d4`):** Deleted all 8 local promoted-duplicate crate directories (`simd_exp_tanh`, `simd_hypot_log`, `floor_simd_math`, `floor_simd_math_f64`, `complex_simd`, `floor_complex`, `scan_reduce_prng`, `floor_scan_rng`) and wired `rattle_opt/BUILD.bazel` + `src/lib.rt` directly to `@rattle_dsp_proofs//{dsp_core,math_f64,math_f32/{exp_tanh,hypot_log,floor,sleef_base,sleef_opt},scan_rng/{base,floor},complex_simd/{base,floor}}`.
+  - **Preserved all 45 existing `kokkos_rattle_*` C ABI exports** verbatim and added **23 new proved C ABI exports** (**68 total exported `T` symbols**, `fma=1765, ymm=7540, ud2=0`):
+    - **Track 5 (`@rattle_dsp_proofs//math_f32/sleef_{base,opt}`):** 8 AVX2+FMA `sin`/`cos`/`atan`/`cbrt` (`base`/`opt`) symbols.
+    - **Track 6 (`//half_convert:kokkos_half_convert`, `#![total]`, `proved = True`, 0 axioms):** 8 symbols (`f32_to_bf16`, `bf16_to_f32`, `f32_to_fp16`, native `u16x16` 32-wide `fp16_radix_key` `base`/`opt`), proving `kokkos_bf16_rne_exact`, `kokkos_fp16_normal_rne_exact`, `kokkos_fp16_subnormal_rne_exact`, `kokkos_fp16_radix_order_iso` via `dsp_core::{FloatFormats, Fp16Order}`.
+    - **Track 7 (`//simd_extra:kokkos_simd_extra`, `#![total]`, `proved = True`, 0 axioms):** 7 symbols (`conj_cmul_f64_{base,opt,floor}`, `absmax_f32_{base,opt}`, `absmax_f64_{base,opt}` via `dsp_core::{ComplexAlgebra, FloatMinMax}`) plus 3 Regime C `ℝ` forward-error theorems (`kokkos_sleef_sin_poly_fma32_near`, `kokkos_sleef_cbrt_newton_fma32_near`, `kokkos_sleef_atan_poly_fma32_near`).
+  - **13/13 Bazel test targets PASS** (11 `@rattle_dsp_proofs` suites + `//half_convert:kokkos_half_convert_test` + `//simd_extra:kokkos_simd_extra_test`).
+  - **Oracle & C++ FFI parity:** Regenerated frozen oracle from unmodified `develop` (`7d66f330b`, `11/11 SHA256SUMS.txt OK`); all C++ FFI parity checks, exhaustive $2^{32}$ `tanh_f32_floor`, dense `f64`, and exhaustive $2^{16}$ `bf16`/`fp16` checks PASS (`f32 max_ulp: exp=1 tanh=1 hypot=2 log=1 sin=2 cos=2 atan=2 cbrt=1 | f64 max_ulp: exp=1 tanh=1 hypot=2 log=1`).
+  - **Rattle Planted-Bug Checks (4/4 caught RED by AnTT, restored GREEN):**
+    1. `half_convert/fp16_overflow_to_nan` (`0x477f_f000_u32 → 0x4780_2000_u32`): rejected by AnTT.
+    2. `half_convert/radix_mask_lsb` (`0x7fff_u16 → 0x7ffe_u16`): rejected by AnTT.
+    3. `simd_extra/absmax_drop_abs` (`amax_f32x8(acc, x.abs()) → amax_f32x8(acc, x)`): rejected by AnTT.
+    4. `simd_extra/regime_c_tight_err` (`whole 19 * sc * sd → whole 10 * sc * sd`): rejected (`NotByTheseFacts`).
+- **Clean Native C++ Backport Branch `perf/rattle-opt` (`5fc9866ed`, off `develop` `7d66f330b`, 0 `rattle_opt/` files; `opt/avx2-simd-math` `7ea06b229` & `opt/avx512-simd-math` `204a01c29` preserved untouched):**
+  - Cherry-picked all 4 prior SIMD math commits (`d1f191b92`, `dc341f38b`, `cc92ee373`, `254f9ff00`) cleanly onto `develop` (`7d66f330b`) and added commit `5fc9866ed` (`SIMD: Vectorize AVX-512F+FMA and AVX2+FMA float sin, cos, atan, and cbrt`, 4 files, `+1207/-10` lines, preserving `KOKKOS_HAVE_INTEL_SVML` precedence).
+  - **Exhaustive $2^{32}$ verification (all 4,294,967,296 binary32 floats, `stride=1`) on BOTH `avx512_fixed_size<16>` and `avx2_fixed_size<8>`:** **`max_ulp = 1`**, **0 symmetry / 0 range / 0 monotonicity / 0 zero / 0 Inf / 0 NaN violations** for all 4 ops (`sin`, `cos`, `atan`, `cbrt`). (Initial $2^{32}$ sweep caught a 2-ULP `atan` seam at `0x3ed413d5`; fixed with exact `TwoSum(ax, 1)` + fast-reciprocal division residual compensation `s_lo`, verified back to `max_ulp = 1` over all $2^{32}$.)
+  - **Multi-compiler & sanitizer verification (`Kokkos_UnitTest_SIMD`, `-Werror`):**
+    - GCC 16.2.1 ZEN4 (`-Werror`): **55/55 passed** (2 device-compat skips); ZEN3 (`-Werror`): **58/58 passed**.
+    - Clang 23.1.5 ZEN4 (`-Werror`): **55/55 passed**; ZEN3 (`-Werror`): **58/58 passed**.
+    - Clang 23.1.5 ASan+UBSan ZEN4 (`-Werror`): **55/55 passed** (0 sanitizer / leak issues).
+    - Pure AVX-512F (`-mavx512f -mfma -mno-avx512dq -Wall -Wextra -Werror`): **PASS** on both GCC 16 & Clang 23.
+  - **Stack usage, code size & `libm` audit (`g++ -O3 -std=c++20 -fstack-usage`):**
+    - `nm -u`: **8 → 0 `libm` calls** (`sinf`/`cosf`/`atanf`/`cbrtf`/`expf`/`tanhf`/`hypotf`/`logf` eliminated) on both ZEN3 and ZEN4.
+    - ZEN4 `.text`: `6,629 B → 6,135 B` (**−494 B**); ZEN3 `.text`: `4,516 B → 5,999 B` (`+1,483 B` incl. out-of-line Payne-Hanek cold helper).
+    - Wrapper stack frames: `atan`/`cbrt`/`exp`/`tanh`/`log`/`hypot`: `256–384 B (ZEN4)` / `160–224 B (ZEN3)` → **`8 B static`**; `sin`/`cos`: `256 B → 128 B` (ZEN4) and `160 B → 64 B` (ZEN3), with cold Payne-Hanek helper isolated out-of-line (`[[gnu::noinline, gnu::cold]]`, `16 B static` scalar core).
+  - **ARM64 FP-contraction check (`zig c++ -target aarch64-linux-musl -O3` + `qemu-aarch64-static`, correctness only, no QEMU timing):** `-ffp-contract=fast` and `-ffp-contract=off` both `sin max_ulp=1, cos max_ulp=1` (PASS).
+  - **Native Planted-Bug Checks (4/4 caught RED by `Kokkos_UnitTest_SIMD`, restored GREEN):** `avx512_sin_qsign`, `avx2_atan_pi4_offset`, `avx512_cbrt_subnormal_bias`, `avx2_payne_hanek_word0`.
+- **Pinned CPU-0 Benchmarks (`taskset -c 0`, `N = 65536`, 25 rounds, median `ns/elem`, Ryzen 9 7900X3D; note concurrent host load `15.1–19.9` across 24 threads):**
+
+| Kernel | Shipped C++ GCC16 (ZEN3 / ZEN4) | Native `perf/rattle-opt` GCC16 (ZEN3 / ZEN4) | Native `perf/rattle-opt` Clang23 (ZEN3 / ZEN4) | Rattle FFI (`base` / `opt` / `floor`) | Best Native Speedup (ZEN4 GCC16) |
+|---|---:|---:|---:|---:|---:|
+| `sin_f32` | 3.858 / 3.708 | 0.647 / **0.436** | 0.614 / **0.393** | 0.676 / **0.249** / — | **8.50×** (Clang 9.34×) |
+| `cos_f32` | 4.157 / 4.033 | 0.768 / **0.392** | 0.604 / **0.400** | 0.715 / **0.257** / — | **10.29×** (Clang 10.11×) |
+| `atan_f32` | 7.140 / 7.325 | 0.829 / **0.434** | 0.787 / **0.512** | 0.473 / **0.321** / — | **16.88×** (Clang 13.19×) |
+| `cbrt_f32` | 6.340 / 6.358 | 0.845 / **0.549** | 0.821 / **0.486** | 7.057 / **0.578** / — | **11.58×** (Clang 12.71×) |
+| `exp_f32` | 3.841 / 3.683 | 0.463 / **0.211** | 0.426 / **0.222** | 0.421 / 0.419 / **0.237** | **17.45×** |
+| `tanh_f32` | 5.191 / 5.493 | 0.677 / **0.414** | 0.796 / **0.417** | 0.478 / **0.459** / 0.543 | **13.27×** |
+| `hypot_f32` | 4.119 / 4.059 | 0.321 / **0.229** | 0.292 / **0.238** | 0.234 / 0.261 / **0.222** | **17.72×** |
+| `log_f32` | 3.906 / 3.775 | 0.591 / **0.287** | 0.603 / **0.333** | 3.388 / 0.800 / **0.281** | **13.15×** |
+| `exp_f64` | 7.262 / 6.652 | 1.208 / **0.503** | 1.321 / **0.639** | — / — / **0.786** | **13.22×** |
+| `exp2_f64` | 4.878 / 4.676 | 1.225 / **0.536** | 1.301 / **0.642** | — | **8.72×** |
+| `log_f64` | 6.354 / 5.678 | 1.546 / **0.693** | 1.803 / **0.833** | — / — / **1.435** | **8.19×** |
+| `log2_f64` | 6.474 / 5.450 | 1.691 / **0.775** | 1.935 / **0.885** | — | **7.03×** |
+| `tanh_f64` | 10.505 / 10.701 | 1.994 / **1.121** | 2.304 / **1.203** | — / — / **1.761** | **9.55×** |
+| `hypot_f64` | 8.391 / 7.265 | 0.522 / **0.440** | 0.505 / **0.425** | — / — / **0.727** | **16.51×** |
+| `f32_to_bf16` | — | — | — | **0.108** / 0.124 / — | — |
+| `bf16_to_f32` | — | — | — | 0.326 / **0.113** (2.89×) / — | — |
+| `f32_to_fp16` | — | — | — | 0.519 / **0.145** (3.58×) / — | — |
+| `fp16_radix_key` | — | — | — | **0.044** / 0.050 / — | — |
+| `conj_cmul_f64` | — | — | — | 0.493 / **0.455** / 0.568 | — |
+| `absmax_f32` | — | — | — | 0.049 / **0.037** (1.33×) / — | — |
+| `absmax_f64` | — | — | — | 0.115 / **0.070** (1.63×) / — | — |

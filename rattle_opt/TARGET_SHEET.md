@@ -4,7 +4,7 @@
 
 - **Upstream URL:** `https://github.com/kokkos/kokkos`
 - **Fork URL:** `https://github.com/offlineartisan/kokkos`
-- **Base Commit:** `1fb3dd3e4` (`upstream/develop`, Kokkos 5.3.99)
+- **Base Commit:** `7d66f330b` (`upstream/develop`, Kokkos 5.3.99; Stage 1–9 originated off `1fb3dd3e4`)
 - **PR Base Branch:** `develop` (NEVER `main`)
 - **Root License:** `Apache-2.0 WITH LLVM-exception` (permissive; NOT copyleft)
 - **Per-File SPDX Headers:** Every touched C++/CMake/shell file carries:
@@ -51,8 +51,8 @@
 
 | Subsystem / File | Executed in GCC/Clang Default AVX2 Build? | Bypassed When |
 |---|---|---|
-| `simd/src/Kokkos_SIMD_Common_Math.hpp` (`exp`, `tanh`, `hypot`, `log`) | **YES** (falls back to scalar array store + lane-by-lane `libm`!) | IntelLLVM with `KOKKOS_HAVE_INTEL_SVML` (for `exp`/`log`/`cbrt` only; `tanh`/`hypot` ALWAYS fall back) |
-| `simd/src/impl/Kokkos_SIMD_Impl_AVX2.hpp` | **YES** (`Kokkos_ARCH_ZEN3` / `-mavx2 -mfma`) | Non-AVX2 / scalar ABI |
+| `simd/src/Kokkos_SIMD_Common_Math.hpp` (`exp`, `exp2`, `log`, `log2`, `tanh`, `hypot`, `sin`, `cos`, `atan`, `cbrt`) | **YES** (falls back to scalar array store + lane-by-lane `libm`!) | IntelLLVM with `KOKKOS_HAVE_INTEL_SVML` (for `exp`/`exp2`/`log`/`log2`/`cbrt`/`sin`/`cos`/`atan`; `tanh`/`hypot` ALWAYS fall back) |
+| `simd/src/impl/Kokkos_SIMD_Impl_AVX2.hpp` & `simd/src/Kokkos_SIMD_AVX512.hpp` | **YES** (`Kokkos_ARCH_ZEN3` / `Kokkos_ARCH_ZEN4`, AVX2+FMA / AVX-512F+FMA) | Non-AVX2 / scalar ABI |
 | `core/src/Kokkos_Complex.hpp` | **YES** (scalar AoS complex ops) | User custom SoA loops |
 | `algorithms/src/Kokkos_Random.hpp` (`XorShift64`, `XorShift1024`) | **YES** (all host & device backends) | Never |
 | `core/src/Kokkos_Parallel_Reduce.hpp` / `Kokkos_Parallel_Scan.hpp` | **YES** (Serial / OpenMP / Threads) | Never |
@@ -71,6 +71,13 @@
 - **Track 4 (`scan_reduce_prng`) — Regime A (Exact integer arithmetic, `0` LSB drift):**
   - `exclusive_scan_u64`, `inclusive_scan_u64`, `reduce_sum_u64`: exact modular `u64` / non-overflowing `ℕ` specification, `0` bit difference across C++ Kokkos, Rattle `base`/`opt`, and Zig rewrite.
   - `xorshift64_step` / `xorshift64_batch`: bit-exact (`0` bit diff) with `Kokkos::Random_XorShift64::urand64()` and `urand()`!
+- **Track 5 (`@rattle_dsp_proofs//math_f32/sleef_{base,opt}` + native C++ `perf/rattle-opt` `sin`/`cos`/`atan`/`cbrt`) — Regime B + C:**
+  - Proved Rattle AVX2+FMA `sin`/`cos`/`atan`/`cbrt` (`sleef_opt`, 0 axioms): `≤ 3.5 ULP` (observed `≤ 2 ULP` for `sin`/`cos`/`atan`, `≤ 1 ULP` for `cbrt`), plus 3 Regime C `ℝ` forward-error theorems in `//simd_extra`.
+  - Native C++ AVX-512F+FMA (`avx512_fixed_size<16>`) and AVX2+FMA (`avx2_fixed_size<8>`) `sin`, `cos`, `atan`, `cbrt` (`perf/rattle-opt` `5fc9866ed`, pure AVX-512F without DQ, 0 `libm` calls): verified **`≤ 1 ULP` across all $2^{32}$ binary32 floats**, bit-exact odd/even symmetry, exact range bounds, strict monotonicity for `atan` and `cbrt`, and exact `±0`/`±Inf`/`NaN` handling.
+- **Track 6 (`//half_convert:kokkos_half_convert`) — Regime A (Exact IEEE-754 RNE bit encoding & total-order radix keys, `0` LSB drift):**
+  - `f32_to_bf16`, `bf16_to_f32`, `f32_to_fp16`, `fp16_radix_key` (native `u16x16` 32-wide): 0-axiom proofs via `@rattle_dsp_proofs//dsp_core` (`FloatFormats`, `Fp16Order`) covering normal + subnormal RNE rounding and FP16 order isomorphism across all $2^{16}$ encodings.
+- **Track 7 (`//simd_extra:kokkos_simd_extra`) — Regime B + C:**
+  - `conj_cmul_f64_batch_{base,opt,floor}` (`0 ULP` via `ComplexAlgebra`), `absmax_f32`/`absmax_f64` (exact IEEE-754 monoid equivalence via `FloatMinMax` including `±0`, `±Inf`, `NaN`), and 3 Regime C `ℝ` forward-error bounds (`kokkos_sleef_{sin_poly,cbrt_newton,atan_poly}_fma32_near`).
 
 ## 6. Stack Frame Budget
 

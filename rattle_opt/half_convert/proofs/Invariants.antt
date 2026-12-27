@@ -1,0 +1,130 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.kokkos_half_convert.crate.given use
+    bf16_to_f32_batch_base-given, bf16_to_f32_batch_opt-given, f32_to_bf16_batch_base-given,
+    f32_to_bf16_batch_opt-given, f32_to_fp16_batch_base-given, f32_to_fp16_batch_opt-given,
+    f32_to_fp16_slow_at-given, fp16_radix_key_batch_base-given, fp16_radix_key_batch_opt-given
+from Rattle.kokkos_half_convert.specs use
+    bf16_to_f32_bits_spec, f32_to_bf16_spec, f32_to_fp16_spec, fp16_radix_key
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub f32_to_bf16_batch_base {𝓁} : f32_to_bf16_batch_base-given {𝓁, _}
+f32_to_bf16_batch_base = record {
+    loop-i = λ now.
+        (now.i ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i → get_or now.out.old k 0 ≡ f32_to_bf16_spec (get_or now.inp.now k 0));
+    loop-i-measure = λ now. length now.inp - now.i;
+}
+
+abbrev pub f32_to_bf16_batch_opt {𝓁} : f32_to_bf16_batch_opt-given {𝓁, _}
+f32_to_bf16_batch_opt = record {
+    vec16 = λ now.
+        (now.i ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i → get_or now.out.old k 0 ≡ f32_to_bf16_spec (get_or now.inp.now k 0));
+    vec16-measure = λ now. length now.inp - now.i;
+    vec8 = λ now.
+        (now.i8 ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i8 → get_or now.out.old k 0 ≡ f32_to_bf16_spec (get_or now.inp.now k 0));
+    vec8-measure = λ now. length now.inp - now.i8;
+    tail = λ now.
+        (now.it ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.it → get_or now.out.old k 0 ≡ f32_to_bf16_spec (get_or now.inp.now k 0));
+    tail-measure = λ now. length now.inp - now.it;
+}
+
+abbrev pub bf16_to_f32_batch_base {𝓁} : bf16_to_f32_batch_base-given {𝓁, _}
+bf16_to_f32_batch_base = record {
+    loop-i = λ now.
+        (now.i ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i → get_or now.out.old k 0 ≡ bf16_to_f32_bits_spec (get_or now.inp.now k 0));
+    loop-i-measure = λ now. length now.inp - now.i;
+}
+
+abbrev pub bf16_to_f32_batch_opt {𝓁} : bf16_to_f32_batch_opt-given {𝓁, _}
+bf16_to_f32_batch_opt = record {
+    vec16 = λ now.
+        (now.i ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i → get_or now.out.old k 0 ≡ bf16_to_f32_bits_spec (get_or now.inp.now k 0));
+    vec16-measure = λ now. length now.inp - now.i;
+    vec8 = λ now.
+        (now.i8 ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i8 → get_or now.out.old k 0 ≡ bf16_to_f32_bits_spec (get_or now.inp.now k 0));
+    vec8-measure = λ now. length now.inp - now.i8;
+    tail = λ now.
+        (now.it ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.it → get_or now.out.old k 0 ≡ bf16_to_f32_bits_spec (get_or now.inp.now k 0));
+    tail-measure = λ now. length now.inp - now.it;
+}
+
+abbrev pub f32_to_fp16_slow_at {𝓁} : f32_to_fp16_slow_at-given {𝓁, _}
+f32_to_fp16_slow_at = record {
+    slow = λ now.
+        (now.j ≤ now.count)
+        × (length now.out.old ≡ length now.args.out.old)
+        × ((l : ℕ) → l < now.j →
+            get_or now.out.old (now.start + l) 0 ≡ f32_to_fp16_spec (get_or now.inp.now (now.start + l) 0))
+        × ((k : ℕ) → k < now.start → get_or now.out.old k 0 ≡ get_or now.args.out.old k 0);
+    slow-measure = λ now. now.count - now.j;
+}
+
+abbrev pub f32_to_fp16_batch_base {𝓁} : f32_to_fp16_batch_base-given {𝓁, _}
+f32_to_fp16_batch_base = record {
+    loop-i = λ now.
+        (now.i ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i → get_or now.out.old k 0 ≡ f32_to_fp16_spec (get_or now.inp.now k 0));
+    loop-i-measure = λ now. length now.inp - now.i;
+}
+
+abbrev pub f32_to_fp16_batch_opt {𝓁} : f32_to_fp16_batch_opt-given {𝓁, _}
+f32_to_fp16_batch_opt = record {
+    vec8 = λ now.
+        (now.i ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i → get_or now.out.old k 0 ≡ f32_to_fp16_spec (get_or now.inp.now k 0));
+    vec8-measure = λ now. length now.inp - now.i;
+    tail = λ now.
+        (now.it ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.it → get_or now.out.old k 0 ≡ f32_to_fp16_spec (get_or now.inp.now k 0));
+    tail-measure = λ now. length now.inp - now.it;
+}
+
+abbrev pub fp16_radix_key_batch_base {𝓁} : fp16_radix_key_batch_base-given {𝓁, _}
+fp16_radix_key_batch_base = record {
+    loop-i = λ now.
+        (now.i ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i → get_or now.out.old k 0 ≡ fp16_radix_key (get_or now.inp.now k 0) now.ascend);
+    loop-i-measure = λ now. length now.inp - now.i;
+}
+
+abbrev pub fp16_radix_key_batch_opt {𝓁} : fp16_radix_key_batch_opt-given {𝓁, _}
+fp16_radix_key_batch_opt = record {
+    vec32 = λ now.
+        (now.i ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i → get_or now.out.old k 0 ≡ fp16_radix_key (get_or now.inp.now k 0) now.ascend);
+    vec32-measure = λ now. length now.inp - now.i;
+    vec16 = λ now.
+        (now.i16 ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.i16 → get_or now.out.old k 0 ≡ fp16_radix_key (get_or now.inp.now k 0) now.ascend);
+    vec16-measure = λ now. length now.inp - now.i16;
+    tail = λ now.
+        (now.it ≤ length now.inp.now)
+        × (length now.out.old ≡ length now.inp.now)
+        × ((k : ℕ) → k < now.it → get_or now.out.old k 0 ≡ fp16_radix_key (get_or now.inp.now k 0) now.ascend);
+    tail-measure = λ now. length now.inp - now.it;
+}
