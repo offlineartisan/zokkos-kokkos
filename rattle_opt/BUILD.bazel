@@ -4,11 +4,12 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 rattle_library(
     name = "kokkos_bridge",
     deps = [
-        "//half_convert:kokkos_half_convert",
         "//simd_extra:kokkos_simd_extra",
         "@rattle//library/std",
         "@rattle_dsp_proofs//complex_simd/base:kokkos_complex_simd",
         "@rattle_dsp_proofs//complex_simd/floor:kokkos_floor_complex",
+        "@rattle_dsp_proofs//dsp_core",
+        "@rattle_dsp_proofs//half_convert",
         "@rattle_dsp_proofs//math_f32/exp_tanh:kokkos_simd_exp_tanh",
         "@rattle_dsp_proofs//math_f32/floor:kokkos_floor_simd_math",
         "@rattle_dsp_proofs//math_f32/hypot_log:kokkos_simd_hypot_log",

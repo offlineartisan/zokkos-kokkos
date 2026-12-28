@@ -22,7 +22,7 @@ bazel test --jobs=4 --override_module=rattle="$RATTLE_DSP/rattle" --override_mod
   @rattle_dsp_proofs//complex_simd/floor:all \
   @rattle_dsp_proofs//scan_rng/base:all \
   @rattle_dsp_proofs//scan_rng/floor:all \
-  //half_convert:all \
+  @rattle_dsp_proofs//half_convert:all \
   //simd_extra:all
 
 bazel build --jobs=4 --override_module=rattle="$RATTLE_DSP/rattle" --override_module=rattle_dsp_proofs="$RATTLE_DSP/proofs" --disk_cache="$CACHE" //:kokkos_bridge //:libkokkos_rattle.so
@@ -31,7 +31,7 @@ cp -f "$KRO/bazel-bin/libkokkos_rattle.so" "$KRO/build/libkokkos_rattle.so"
 
 echo "=== [2/7] 0-axiom, 0-unsafe-block & dup_scan audit ==="
 if rg -n '^\s*axiom\b|\bunproved\b|proved\s*=\s*False|\bunsafe\s*\{' \
-    "$KRO/half_convert" "$KRO/simd_extra" \
+    "$RATTLE_DSP/proofs/half_convert" "$KRO/simd_extra" \
     "$KRO/src" "$KRO/proofs" "$KRO/BUILD.bazel"; then
   echo "ERROR: Found axiom/unproved/proved=False/unsafe block!" >&2
   exit 1

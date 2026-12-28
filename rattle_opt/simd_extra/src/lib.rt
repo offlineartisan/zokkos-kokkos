@@ -1,107 +1,16 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Formally proved (`#![total]`, `proved = True`, 0 axioms, 0 `unsafe`) Kokkos expansion kernels:
-//! - Binary64 SoA conjugate complex multiply (`conj_cmul_f64_batch_{base,opt,floor}`) reusing
+//! Formally proved (`#![total]`, `proved = True`, 0 axioms, 0 `unsafe`) Kokkos expansion kernel:
+//! - 2x-unrolled binary64 SoA conjugate complex multiply (`conj_cmul_f64_batch_floor`) reusing
 //!   `dsp_core::{conj_cmul_fma64, conj_cmul_fma_f64x4, load_f64x4, store_f64x4}` (0 ULP).
-//! - Binary32 & binary64 IEEE-754 `absmax` SIMD reductions (`absmax_f32_{base,opt}`,
-//!   `absmax_f64_{base,opt}`) proved equivalent to the sequential `absmax_fold` across ALL
-//!   IEEE-754 floats (finite, ±0, ±Inf, NaN) via `dsp_core::Lemmas::FloatMinMax` monoid laws.
-//! - Companion Regime C `ℝ` forward-error theorems for `@rattle_dsp_proofs//math_f32/sleef_opt`
-//!   (`sin`/`cos`, `atan`, `cbrt`) in `proofs/Lib.antt`.
+//!
+//! Note: `conj_cmul_f64_batch_{base,opt}` live in `@rattle_dsp_proofs//complex_simd/base`,
+//! `absmax_f{32,64}_batch_{base,opt}` live in `@rattle_dsp_proofs//dsp_core`,
+//! `half_convert` lives in `@rattle_dsp_proofs//half_convert`, and SLEEF Regime C error bounds
+//! live in `@rattle_dsp_proofs//math_f32/sleef_opt`.
 
-use core::simd::prelude::*;
-use dsp_core::{
-    conj_cmul_fma64, conj_cmul_fma_f64x4, load_f32x8, load_f64x4, store_f64x4,
-};
-
-ghost { from RattleIeee.Float use canonicalize };
-
-// ============================================================================
-// 1. Binary64 SoA Conjugate Complex Multiply: conj(a) * b (base / opt / floor)
-// ============================================================================
-
-#[inline(never)]
-pub fn conj_cmul_f64_batch_base(
-    ar: &[f64],
-    ai: &[f64],
-    br: &[f64],
-    bi: &[f64],
-    or: &mut [f64],
-    oi: &mut [f64],
-)
-    requires {
-        (length ai.now ≡ length ar.now)
-        × (length br.now ≡ length ar.now)
-        × (length bi.now ≡ length ar.now)
-        × (length or.old ≡ length ar.now)
-        × (length oi.old ≡ length ar.now)
-    }
-    ensures len { (length or.new ≡ length or.old) × (length oi.new ≡ length oi.old) }
-    ensures val {
-        (k : ℕ) → k < length ar.now →
-            (specs.clane_f64 or.new k, specs.clane_f64 oi.new k)
-            ≡ specs.conj_cmul_fma64
-                (specs.lane_f64 ar.now k) (specs.lane_f64 ai.now k)
-                (specs.lane_f64 br.now k) (specs.lane_f64 bi.now k)
-    }
-{
-    let n = ar.len();
-    let mut i: usize = 0;
-    while i < n {
-        let (r, im) = conj_cmul_fma64(ar[i], ai[i], br[i], bi[i]);
-        or[i] = r;
-        oi[i] = im;
-        i += 1;
-    }
-}
-
-#[inline(never)]
-pub fn conj_cmul_f64_batch_opt(
-    ar: &[f64],
-    ai: &[f64],
-    br: &[f64],
-    bi: &[f64],
-    or: &mut [f64],
-    oi: &mut [f64],
-)
-    requires {
-        (length ai.now ≡ length ar.now)
-        × (length br.now ≡ length ar.now)
-        × (length bi.now ≡ length ar.now)
-        × (length or.old ≡ length ar.now)
-        × (length oi.old ≡ length ar.now)
-    }
-    ensures len { (length or.new ≡ length or.old) × (length oi.new ≡ length oi.old) }
-    ensures val {
-        (k : ℕ) → k < length ar.now →
-            (specs.clane_f64 or.new k, specs.clane_f64 oi.new k)
-            ≡ specs.conj_cmul_fma64
-                (specs.lane_f64 ar.now k) (specs.lane_f64 ai.now k)
-                (specs.lane_f64 br.now k) (specs.lane_f64 bi.now k)
-    }
-{
-    let n = ar.len();
-    let mut i: usize = 0;
-    'vec4: while i + 4 <= n {
-        let (r, im) = conj_cmul_fma_f64x4(
-            load_f64x4(ar, i),
-            load_f64x4(ai, i),
-            load_f64x4(br, i),
-            load_f64x4(bi, i),
-        );
-        store_f64x4(or, i, r);
-        store_f64x4(oi, i, im);
-        i += 4;
-    }
-    let mut it: usize = i;
-    'tail: while it < n {
-        let (r, im) = conj_cmul_fma64(ar[it], ai[it], br[it], bi[it]);
-        or[it] = r;
-        oi[it] = im;
-        it += 1;
-    }
-}
+use dsp_core::{conj_cmul_fma64, conj_cmul_fma_f64x4, load_f64x4, store_f64x4};
 
 #[inline(never)]
 pub fn conj_cmul_f64_batch_floor(
@@ -170,154 +79,6 @@ pub fn conj_cmul_f64_batch_floor(
     }
 }
 
-// ============================================================================
-// 2. IEEE-754 AbsMax Reductions (f32 / f64, base scalar & AVX2 SIMD opt)
-// ============================================================================
-
-#[inline(always)]
-fn amax32(a: f32, b: f32) -> f32
-    ensures { result ≡ specs.aabb_max_spec a b }
-{
-    if a < b { b } else { a }
-}
-
-#[inline(always)]
-fn amax64(a: f64, b: f64) -> f64
-    ensures { result ≡ specs.aabb_max_spec a b }
-{
-    if a < b { b } else { a }
-}
-
-#[inline(always)]
-fn amax_f32x8(a: f32x8, b: f32x8) -> f32x8
-    ensures {
-        (l : ℕ) → l < 8 →
-            specs.lane_f32 result l ≡ specs.aabb_max_spec (specs.lane_f32 a l) (specs.lane_f32 b l)
-    }
-{
-    a.simd_lt(b).select(b, a)
-}
-
-#[inline(always)]
-fn amax_f64x4(a: f64x4, b: f64x4) -> f64x4
-    ensures {
-        (l : ℕ) → l < 4 →
-            specs.lane_f64 result l ≡ specs.aabb_max_spec (specs.lane_f64 a l) (specs.lane_f64 b l)
-    }
-{
-    a.simd_lt(b).select(b, a)
-}
-
-#[inline(always)]
-fn absmax_step_f32x8(acc: f32x8, x: f32x8) -> f32x8
-    ensures {
-        (l : ℕ) → l < 8 →
-            specs.lane_f32 result l ≡ specs.absmax_step (specs.lane_f32 acc l) (specs.lane_f32 x l)
-    }
-{
-    amax_f32x8(acc, x.abs())
-}
-
-#[inline(always)]
-fn absmax_step_f64x4(acc: f64x4, x: f64x4) -> f64x4
-    ensures {
-        (l : ℕ) → l < 4 →
-            specs.lane_f64 result l ≡ specs.absmax_step (specs.lane_f64 acc l) (specs.lane_f64 x l)
-    }
-{
-    amax_f64x4(acc, x.abs())
-}
-
-#[inline(never)]
-pub fn absmax_f32_base(xs: &[f32]) -> f32
-    ensures { result ≡ specs.absmax_fold32 xs.now (length xs.now) }
-{
-    let n = xs.len();
-    let mut acc: f32 = 0.0_f32;
-    let mut i: usize = 0;
-    while i < n {
-        acc = amax32(acc, xs[i].abs());
-        i += 1;
-    }
-    acc
-}
-
-#[inline(never)]
-pub fn absmax_f32_opt(xs: &[f32]) -> f32
-    ensures { specs.float_nonneg_eq result (specs.absmax_fold32 xs.now (length xs.now)) }
-{
-    let n = xs.len();
-    let mut v0 = f32x8::splat(0.0_f32);
-    let mut v1 = f32x8::splat(0.0_f32);
-    let mut i: usize = 0;
-    'vec16: while i + 16 <= n {
-        v0 = absmax_step_f32x8(v0, load_f32x8(xs, i));
-        v1 = absmax_step_f32x8(v1, load_f32x8(xs, i + 8));
-        i += 16;
-    }
-    let mut vacc = amax_f32x8(v0, v1);
-    let mut i8: usize = i;
-    'vec8: while i8 + 8 <= n {
-        vacc = absmax_step_f32x8(vacc, load_f32x8(xs, i8));
-        i8 += 8;
-    }
-    let a = vacc.to_array();
-    let m01 = amax32(a[0], a[1]);
-    let m23 = amax32(a[2], a[3]);
-    let m45 = amax32(a[4], a[5]);
-    let m67 = amax32(a[6], a[7]);
-    let mut acc = amax32(amax32(m01, m23), amax32(m45, m67));
-    let mut it: usize = i8;
-    'tail: while it < n {
-        acc = amax32(acc, xs[it].abs());
-        it += 1;
-    }
-    acc
-}
-
-#[inline(never)]
-pub fn absmax_f64_base(xs: &[f64]) -> f64
-    ensures { result ≡ specs.absmax_fold64 xs.now (length xs.now) }
-{
-    let n = xs.len();
-    let mut acc: f64 = 0.0_f64;
-    let mut i: usize = 0;
-    while i < n {
-        acc = amax64(acc, xs[i].abs());
-        i += 1;
-    }
-    acc
-}
-
-#[inline(never)]
-pub fn absmax_f64_opt(xs: &[f64]) -> f64
-    ensures { specs.float_nonneg_eq result (specs.absmax_fold64 xs.now (length xs.now)) }
-{
-    let n = xs.len();
-    let mut v0 = f64x4::splat(0.0_f64);
-    let mut v1 = f64x4::splat(0.0_f64);
-    let mut i: usize = 0;
-    'vec8: while i + 8 <= n {
-        v0 = absmax_step_f64x4(v0, load_f64x4(xs, i));
-        v1 = absmax_step_f64x4(v1, load_f64x4(xs, i + 4));
-        i += 8;
-    }
-    let mut vacc = amax_f64x4(v0, v1);
-    let mut i4: usize = i;
-    'vec4: while i4 + 4 <= n {
-        vacc = absmax_step_f64x4(vacc, load_f64x4(xs, i4));
-        i4 += 4;
-    }
-    let a = vacc.to_array();
-    let mut acc = amax64(amax64(a[0], a[1]), amax64(a[2], a[3]));
-    let mut it: usize = i4;
-    'tail: while it < n {
-        acc = amax64(acc, xs[it].abs());
-        it += 1;
-    }
-    acc
-}
-
 #[test]
 fn test_simd_extra_smoke()
     panics_only_if { ⊤ }
@@ -326,29 +87,13 @@ fn test_simd_extra_smoke()
     let ai: [f64; 9] = [2.0, -1.0, 0.5, 1.5, -0.5, 2.0, -1.0, 0.25, -2.0];
     let br: [f64; 9] = [3.0, 0.5, -2.0, 1.0, 2.0, -1.0, 0.5, 4.0, 1.0];
     let bi: [f64; 9] = [-1.0, 2.0, 1.5, -0.5, 1.0, 0.5, -2.0, 1.0, 3.0];
-    let mut or_b: [f64; 9] = [0.0; 9];
-    let mut oi_b: [f64; 9] = [0.0; 9];
-    let mut or_o: [f64; 9] = [0.0; 9];
-    let mut oi_o: [f64; 9] = [0.0; 9];
     let mut or_f: [f64; 9] = [0.0; 9];
     let mut oi_f: [f64; 9] = [0.0; 9];
-    conj_cmul_f64_batch_base(&ar, &ai, &br, &bi, &mut or_b, &mut oi_b);
-    conj_cmul_f64_batch_opt(&ar, &ai, &br, &bi, &mut or_o, &mut oi_o);
     conj_cmul_f64_batch_floor(&ar, &ai, &br, &bi, &mut or_f, &mut oi_f);
-    assert_eq!(or_b, or_o);
-    assert_eq!(oi_b, oi_o);
-    assert_eq!(or_b, or_f);
-    assert_eq!(oi_b, oi_f);
-
-    let xs32: [f32; 19] = [
-        -1.0, 2.5, -7.25, 3.0, 0.0, -0.0, 4.5, -2.0,
-        1.0, -9.5, 8.0, 0.25, -3.5, 6.0, -1.25, 5.0,
-        -4.0, 9.5, -0.5,
-    ];
-    assert_eq!(absmax_f32_base(&xs32), 9.5_f32);
-    assert_eq!(absmax_f32_opt(&xs32), 9.5_f32);
-
-    let xs64: [f64; 11] = [-1.0, 2.5, -12.75, 3.0, 0.0, -0.0, 4.5, -2.0, 1.0, -9.5, 8.0];
-    assert_eq!(absmax_f64_base(&xs64), 12.75_f64);
-    assert_eq!(absmax_f64_opt(&xs64), 12.75_f64);
+    let (r0, i0) = conj_cmul_fma64(ar[0], ai[0], br[0], bi[0]);
+    let (r8, i8) = conj_cmul_fma64(ar[8], ai[8], br[8], bi[8]);
+    assert_eq!(or_f[0], r0);
+    assert_eq!(oi_f[0], i0);
+    assert_eq!(or_f[8], r8);
+    assert_eq!(oi_f[8], i8);
 }

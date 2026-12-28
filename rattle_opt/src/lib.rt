@@ -650,7 +650,7 @@ pub extern "C" fn kokkos_rattle_f32_to_bf16_base(inp: &[u32], out: &mut [u16])
     requires { length inp.now ≡ length out.old }
     ensures { length out.new ≡ length out.old }
 {
-    kokkos_half_convert::f32_to_bf16_batch_base(inp, out);
+    half_convert::f32_to_bf16_batch_base(inp, out);
 }
 
 #[unsafe(no_mangle)]
@@ -658,7 +658,7 @@ pub extern "C" fn kokkos_rattle_f32_to_bf16_opt(inp: &[u32], out: &mut [u16])
     requires { length inp.now ≡ length out.old }
     ensures { length out.new ≡ length out.old }
 {
-    kokkos_half_convert::f32_to_bf16_batch_opt(inp, out);
+    half_convert::f32_to_bf16_batch_opt(inp, out);
 }
 
 #[unsafe(no_mangle)]
@@ -666,7 +666,7 @@ pub extern "C" fn kokkos_rattle_bf16_to_f32_base(inp: &[u16], out: &mut [u32])
     requires { length inp.now ≡ length out.old }
     ensures { length out.new ≡ length out.old }
 {
-    kokkos_half_convert::bf16_to_f32_batch_base(inp, out);
+    half_convert::bf16_to_f32_batch_base(inp, out);
 }
 
 #[unsafe(no_mangle)]
@@ -674,7 +674,7 @@ pub extern "C" fn kokkos_rattle_bf16_to_f32_opt(inp: &[u16], out: &mut [u32])
     requires { length inp.now ≡ length out.old }
     ensures { length out.new ≡ length out.old }
 {
-    kokkos_half_convert::bf16_to_f32_batch_opt(inp, out);
+    half_convert::bf16_to_f32_batch_opt(inp, out);
 }
 
 #[unsafe(no_mangle)]
@@ -682,7 +682,7 @@ pub extern "C" fn kokkos_rattle_f32_to_fp16_base(inp: &[u32], out: &mut [u16])
     requires { length inp.now ≡ length out.old }
     ensures { length out.new ≡ length out.old }
 {
-    kokkos_half_convert::f32_to_fp16_batch_base(inp, out);
+    half_convert::f32_to_fp16_batch_base(inp, out);
 }
 
 #[unsafe(no_mangle)]
@@ -690,7 +690,7 @@ pub extern "C" fn kokkos_rattle_f32_to_fp16_opt(inp: &[u32], out: &mut [u16])
     requires { length inp.now ≡ length out.old }
     ensures { length out.new ≡ length out.old }
 {
-    kokkos_half_convert::f32_to_fp16_batch_opt(inp, out);
+    half_convert::f32_to_fp16_batch_opt(inp, out);
 }
 
 #[unsafe(no_mangle)]
@@ -698,7 +698,7 @@ pub extern "C" fn kokkos_rattle_fp16_radix_key_base(inp: &[u16], out: &mut [u16]
     requires { length inp.now ≡ length out.old }
     ensures { length out.new ≡ length out.old }
 {
-    kokkos_half_convert::fp16_radix_key_batch_base(inp, out, ascend != 0);
+    half_convert::fp16_radix_key_batch_base(inp, out, ascend != 0);
 }
 
 #[unsafe(no_mangle)]
@@ -706,7 +706,7 @@ pub extern "C" fn kokkos_rattle_fp16_radix_key_opt(inp: &[u16], out: &mut [u16],
     requires { length inp.now ≡ length out.old }
     ensures { length out.new ≡ length out.old }
 {
-    kokkos_half_convert::fp16_radix_key_batch_opt(inp, out, ascend != 0);
+    half_convert::fp16_radix_key_batch_opt(inp, out, ascend != 0);
 }
 
 // ============================================================================
@@ -731,7 +731,7 @@ pub extern "C" fn kokkos_rattle_conj_cmul_f64_base(
     }
     ensures { (length or.new ≡ length or.old) × (length oi.new ≡ length oi.old) }
 {
-    kokkos_simd_extra::conj_cmul_f64_batch_base(ar, ai, br, bi, or, oi);
+    kokkos_complex_simd::conj_cmul_f64_batch_base(ar, ai, br, bi, or, oi);
 }
 
 #[unsafe(no_mangle)]
@@ -752,7 +752,7 @@ pub extern "C" fn kokkos_rattle_conj_cmul_f64_opt(
     }
     ensures { (length or.new ≡ length or.old) × (length oi.new ≡ length oi.old) }
 {
-    kokkos_simd_extra::conj_cmul_f64_batch_opt(ar, ai, br, bi, or, oi);
+    kokkos_complex_simd::conj_cmul_f64_batch_opt(ar, ai, br, bi, or, oi);
 }
 
 #[unsafe(no_mangle)]
@@ -778,20 +778,20 @@ pub extern "C" fn kokkos_rattle_conj_cmul_f64_floor(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kokkos_rattle_absmax_f32_base(xs: &[f32]) -> f32 {
-    kokkos_simd_extra::absmax_f32_base(xs)
+    dsp_core::absmax_f32_batch_base(xs)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kokkos_rattle_absmax_f32_opt(xs: &[f32]) -> f32 {
-    kokkos_simd_extra::absmax_f32_opt(xs)
+    dsp_core::absmax_f32_batch_opt(xs)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kokkos_rattle_absmax_f64_base(xs: &[f64]) -> f64 {
-    kokkos_simd_extra::absmax_f64_base(xs)
+    dsp_core::absmax_f64_batch_base(xs)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kokkos_rattle_absmax_f64_opt(xs: &[f64]) -> f64 {
-    kokkos_simd_extra::absmax_f64_opt(xs)
+    dsp_core::absmax_f64_batch_opt(xs)
 }
